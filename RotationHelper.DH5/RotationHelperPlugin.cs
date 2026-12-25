@@ -81,9 +81,9 @@ public class BuffManager : IDisposable
 
 	private System.Threading.Timer _maintenanceTimer;
 
-	private bool _tickRunning;
+	private int _tickRunning;
 
-	private bool _disposed;
+	private volatile bool _disposed;
 
 	private bool _progressActive;
 
@@ -104,6 +104,16 @@ public class BuffManager : IDisposable
 	internal IEntity _currentEntity;
 	internal IEntity _selectedObject;
 	internal IReadOnlyList<IEntity> _entities = System.Array.Empty<IEntity>();
+
+	internal void UpdateCache(IEntity currentEntity, IEntity selectedObject, IReadOnlyList<IEntity> entities)
+	{
+		_currentEntity = currentEntity;
+		_selectedObject = selectedObject;
+		if (entities != null)
+		{
+			_entities = entities;
+		}
+	}
 
 	internal void RefreshCache()
 	{
@@ -359,7 +369,7 @@ public class BuffManager : IDisposable
 			{
 				WriteIndented = true
 			});
-			File.WriteAllText(profilePath, contents);
+			RotationHelperPlugin.WriteAllTextAtomic(profilePath, contents);
 		}
 		catch (Exception ex)
 		{
@@ -374,11 +384,11 @@ public class BuffManager : IDisposable
 
 	public void MaintenanceTick()
 	{
-		if (_tickRunning || _disposed)
+		if (_disposed || Interlocked.CompareExchange(ref _tickRunning, 1, 0) != 0)
 		{
 			return;
 		}
-		_tickRunning = true;
+		// guard acquired by Interlocked.CompareExchange above
 		try
 		{
 			DateTime utcNow = DateTime.UtcNow;
@@ -413,7 +423,7 @@ public class BuffManager : IDisposable
 		}
 		finally
 		{
-			_tickRunning = false;
+			Interlocked.Exchange(ref _tickRunning, 0);
 		}
 	}
 
@@ -580,7 +590,7 @@ public class BuffManager : IDisposable
 	{
 		try
 		{
-			System.IO.File.AppendAllText(System.IO.Path.Combine(RotationHelperPlugin.AppDataDir, "hudentry.log"), $"[{DateTime.Now:HH:mm:ss.fff}] GetBuffRemaining entry name={buff.Name} gdppNull={_gameDataProvider==null} activeEffects={_activeEffects.Count}\r\n");
+			// (debug file trace removed: was writing hudentry.log every call)
 			uint num = buff.EffectDid ?? buff.ActionDid;
 			if (num == 0)
 			{
@@ -627,8 +637,8 @@ public class BuffManager : IDisposable
 				}
 			}
 			IReadOnlyDictionary<int, IActiveEffect> readOnlyDictionary = null;
-			try { readOnlyDictionary = _gameDataProvider?.GetActiveEffects(); } catch (Exception ex) { System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "buffdebug.log"), $"[{DateTime.Now:HH:mm:ss.fff}] GetActiveEffects THREW: {ex}\r\n"); }
-			System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "buffdebug.log"), $"[{DateTime.Now:HH:mm:ss.fff}] BuffDebug call from {buff.Name} num=0x{num:X8} dictNull={readOnlyDictionary==null} dictCount={(readOnlyDictionary==null?0:readOnlyDictionary.Count)}\r\n");
+			try { readOnlyDictionary = _gameDataProvider?.GetActiveEffects(); } catch { }
+			// (debug file trace removed: was writing buffdebug.log every call)
 			if (readOnlyDictionary != null && readOnlyDictionary.Count > 0)
 			{
 				foreach (KeyValuePair<int, IActiveEffect> item in readOnlyDictionary)
@@ -675,11 +685,11 @@ public class BuffManager : IDisposable
 							string effText = RotationHelperPlugin.ExtractTextFromProps(nameProps, (uint)nameItem.Value.EffectDid, namePm);
 							if (string.IsNullOrEmpty(effText))
 							{
-								try { File.AppendAllText(Path.Combine(System.IO.Path.GetTempPath(), "buffdebug.log"), $"[{DateTime.Now:HH:mm:ss.fff}] BuffDebug [{buff.Name}] effectDid=0x{nameItem.Value.EffectDid:X8} effText=null\r\n"); } catch {}
+								// (debug file trace removed)
 								continue;
 							}
 							string stripped = effText.StartsWith("Spell: ", StringComparison.OrdinalIgnoreCase) ? effText.Substring(7) : effText;
-							try { File.AppendAllText(Path.Combine(System.IO.Path.GetTempPath(), "buffdebug.log"), $"[{DateTime.Now:HH:mm:ss.fff}] BuffDebug [{buff.Name}] effectDid=0x{nameItem.Value.EffectDid:X8} effText='{effText}' stripped='{stripped.Trim()}'\r\n"); } catch {}
+							// (debug file trace removed)
 							if (!string.Equals(stripped.Trim(), buff.Name.Trim(), StringComparison.OrdinalIgnoreCase) && !stripped.Trim().Contains(buff.Name.Trim(), StringComparison.OrdinalIgnoreCase) && !buff.Name.Trim().Contains(stripped.Trim(), StringComparison.OrdinalIgnoreCase))
 							{
 								continue;
@@ -868,7 +878,7 @@ public class BuffManager : IDisposable
 			{
 				return false;
 			}
-			string text = property?.ToString();
+			string text = Convert.ToString(property.Value);
 			if (string.IsNullOrEmpty(stance.ExpectedValue))
 			{
 				return !string.IsNullOrEmpty(text);
@@ -1214,7 +1224,7 @@ public class HudImGui
 		{
 			return;
 		}
-		try { System.IO.File.AppendAllText(System.IO.Path.Combine(RotationHelperPlugin.AppDataDir, "hudtrace.log"), $"[{DateTime.Now:HH:mm:ss.fff}] Hud.Render: showBuffs={config.HudShowBuffs} showCooldowns={config.HudShowCooldowns} showToggles={config.HudShowToggles} showTarget={config.HudShowTarget}\r\n"); } catch {}
+		// (debug file trace removed: was writing hudtrace.log every frame)
 		ImGuiNET.ImGui.SetNextWindowPos(new System.Numerics.Vector2(config.HudX, config.HudY), ImGuiNET.ImGuiCond.FirstUseEver);
 		ImGuiNET.ImGui.SetNextWindowBgAlpha(0.65f);
 		ImGuiNET.ImGui.SetNextWindowSizeConstraints(new System.Numerics.Vector2(230f, 40f), new System.Numerics.Vector2(400f, 600f));
@@ -1339,7 +1349,7 @@ private static string FormatTime(int seconds)
 		BuffManager buffManager = _plugin.BuffManager;
 		if (buffManager == null)
 		{
-			_plugin.Log("HUD[Buffs] buffManager=null");
+			// (per-frame HUD log removed)
 			return;
 		}
 		var activeBuffs = new System.Collections.Generic.List<System.Tuple<RotationAbility, BuffRemaining>>();
@@ -1367,7 +1377,7 @@ private static string FormatTime(int seconds)
 		}
 		if (activeBuffs.Count == 0)
 		{
-			_plugin.Log($"HUD[Buffs] total={bfTotal} active=0");
+			// (per-frame HUD log removed)
 			return;
 		}
 		ImGuiNET.ImGui.TextColored(new System.Numerics.Vector4(0.55f, 0.95f, 0.65f, 1f), "Active Buffs");
@@ -1403,7 +1413,7 @@ private static string FormatTime(int seconds)
 			ImGuiNET.ImGui.SameLine(0, 4);
 			ImGuiNET.ImGui.TextColored(countdownColor, FormatTime(buffRemaining.RemainingSeconds));
 		}
-		_plugin.Log($"HUD[Buffs] total={bfTotal} active={activeBuffs.Count}");
+		// (per-frame HUD log removed)
 	}
 
 }
@@ -1678,7 +1688,7 @@ public class ImGuiConfigWindow
 			ImGuiNET.ImGui.SetNextItemWidth(120f);
 			if (ImGuiNET.ImGui.InputFloat("Max Range", ref range))
 			{
-				config.AutoTargetMaxRange = range;
+				config.AutoTargetMaxRange = Math.Max(0f, range);
 				_plugin.SaveConfig();
 			}
 			float cluster = config.ClusterRadius;
@@ -3168,7 +3178,7 @@ public List<uint> EnabledZoneDids { get; set; } = new List<uint>();
 			{
 				WriteIndented = true
 			});
-			File.WriteAllText(path, contents);
+			RotationHelperPlugin.WriteAllTextAtomic(path, contents);
 		}
 		catch (Exception ex)
 		{
@@ -3240,7 +3250,7 @@ public class RotationHelperPlugin : IPlugin, IDisposable
 			}
 		}
 catch { }
-		BuffManager?.RefreshCache();
+					BuffManager?.UpdateCache(_currentEntity, _selectedObject, _entities);
 	}
 
 	public void ImGui_Render()
@@ -3471,7 +3481,7 @@ catch { }
 
 	private System.Threading.Timer _refreshTimer;
 
-	private bool _autocastTickRunning;
+	private int _autocastTickRunning;
 
 	internal GameDataCache GameCache = new GameDataCache();
 
@@ -3570,6 +3580,25 @@ catch { }
 	private int _pressDroppedCount = 0;
 	private DateTime _lastPressStatsUtc = DateTime.MinValue;
 	private DateTime _lastRotationFireUtc = DateTime.MinValue;
+	// Target-level cast refusal memory. The client refuses a cast when a closed
+	// door or wall blocks the target (or it is out of range) and the press is
+	// reported as dropped. Two refusals in a row on the same target make
+	// auto-target skip that target for a few seconds.
+	private ulong _pendingPressTargetId = 0UL;
+	private string _pendingPressTargetName = "";
+	private readonly Dictionary<ulong, int> _targetDropCount = new Dictionary<ulong, int>();
+	private readonly Dictionary<ulong, DateTime> _targetDropLastUtc = new Dictionary<ulong, DateTime>();
+	private readonly Dictionary<ulong, DateTime> _blockedTargetUntilUtc = new Dictionary<ulong, DateTime>();
+	private DateTime _lastBlockedTargetLogUtc = DateTime.MinValue;
+	private const int TargetBlockDropThreshold = 2;
+	private const double TargetBlockSeconds = 8.0;
+	private const double AlertBlockSeconds = 20.0;
+	private DateTime _lastDoorDumpTime = DateTime.MinValue;
+	private readonly Dictionary<ulong, DateTime> _doorDumpTimes = new Dictionary<ulong, DateTime>();
+	private readonly object _blockedTargetLock = new object();
+	// AI_WaitingForEntrance (0x10000882): set while a monster's AI is waiting
+	// for the player to enter its area (for example behind a closed door).
+	private static readonly uint AiWaitingForEntranceDid = 268437634u;
 
 	// Learned per-ability cooldown state, read straight from the ability's own
 	// timer property. See AbilityTimerSaysCooling.
@@ -3824,6 +3853,10 @@ catch { }
 		{
 			return false;
 		}
+		if (selectedObject.IsDeleted)
+		{
+			return false;
+		}
 		if (selectedObject.InstanceId == gdp.GetCurrentCharacterId().GetValueOrDefault())
 		{
 			return false;
@@ -3862,6 +3895,10 @@ catch { }
 			case WeenieType.Collectable:
 				return false;
 			}
+		}
+		if (num.HasValue && !((num.Value & (uint)MajorWeenieType.MajorTypeMask) == ((uint)MajorWeenieType.Monster & (uint)MajorWeenieType.MajorTypeMask) && (num.Value & 0x10000u) != 0u))
+		{
+			return false;
 		}
 		if (!selectedObject.HitPoints_Max.HasValue || selectedObject.HitPoints_Max.Value <= 0)
 		{
@@ -4466,6 +4503,15 @@ catch { }
 			return Task.CompletedTask;
 		});
 		SwapToCharacterConfig();
+		try
+		{
+			_eventProvider.OnAddAlert.AddHandler(delegate(IAddAlert alert)
+			{
+				HandleGameAlert(alert);
+				return Task.CompletedTask;
+			});
+		}
+		catch (Exception ex) { Log("OnAddAlert subscribe failed: " + ex.Message); }
 	}
 
 	internal void TogglePause()
@@ -5022,6 +5068,11 @@ catch { }
 		if (remaining > _pendingPressBaseRemaining + 0.6)
 		{
 			_pressLandedCount++;
+			lock (_blockedTargetLock)
+			{
+				_targetDropCount.Remove(_pendingPressTargetId);
+				_blockedTargetUntilUtc.Remove(_pendingPressTargetId);
+			}
 			// A landed cast just started this ability's own cooldown, so its
 			// ready time minus that cooldown is what the game clock reads right
 			// now. That is the most accurate clock sample available, and taking
@@ -5045,6 +5096,7 @@ catch { }
 		if ((utcNow - _pendingPressUtc).TotalMilliseconds >= 900.0)
 		{
 			_pressDroppedCount++;
+			RecordDroppedPressTarget(utcNow);
 			// A refused press only means "not yet" - the game was still busy.
 			// Put the ability back near the front of the queue so it gets the
 			// next attempt instead of sitting behind everything else.
@@ -5062,6 +5114,181 @@ catch { }
 		{
 			_lastPressStatsUtc = utcNow;
 			Log($"PRESS STATS landed={_pressLandedCount} dropped={_pressDroppedCount} gap={_adaptivePressGapMs:F0}ms");
+		}
+	}
+
+	private void RecordDroppedPressTarget(DateTime utcNow)
+	{
+		ulong targetId = _pendingPressTargetId;
+		if (targetId == 0UL)
+		{
+			return;
+		}
+		lock (_blockedTargetLock)
+		{
+			int count = 1;
+			if (_targetDropCount.TryGetValue(targetId, out int prev)
+				&& _targetDropLastUtc.TryGetValue(targetId, out DateTime last)
+				&& (utcNow - last).TotalSeconds <= 5.0)
+			{
+				count = prev + 1;
+			}
+			_targetDropCount[targetId] = count;
+			_targetDropLastUtc[targetId] = utcNow;
+			if (count >= TargetBlockDropThreshold)
+			{
+				_blockedTargetUntilUtc[targetId] = utcNow.AddSeconds(TargetBlockSeconds);
+				_targetDropCount[targetId] = 0;
+											Log($"TARGET BLOCKED [{_pendingPressTargetName}] id={targetId} — {count} casts refused in a row (door/wall/range), skipping it for {TargetBlockSeconds:F0}s");
+			}
+		}
+	}
+
+	private IEntity FindEntityById(ulong instanceId)
+	{
+			IEntity selected = _selectedObject;
+			if (selected != null && selected.InstanceId == instanceId)
+			{
+				return selected;
+			}
+			IReadOnlyList<IEntity> list = _entities;
+			if (list != null)
+			{
+				foreach (IEntity item in list)
+				{
+					if (item != null && item.InstanceId == instanceId)
+					{
+						return item;
+					}
+				}
+			}
+			return null;
+		}
+
+		// Blocks the target plus any counted enemy standing near it (for example
+		// two monsters behind the same closed door) so auto-target does not jump
+		// from one blocked target to the other.
+	private void 			BlockTargetArea(ulong targetId, DateTime until)
+		{
+			lock (_blockedTargetLock)
+			{
+				_blockedTargetUntilUtc[targetId] = until;
+				_targetDropCount[targetId] = 0;
+			}
+			try
+			{
+				IEntity blockedEntity = FindEntityById(targetId);
+				Vector3? blockedPos = blockedEntity != null ? GetEntityWorldPosition(blockedEntity) : null;
+				if (!blockedPos.HasValue)
+				{
+					return;
+				}
+				int extra = 0;
+				IReadOnlyList<IEntity> list = _entities;
+				if (list == null)
+				{
+					return;
+				}
+				foreach (IEntity item in list)
+				{
+					if (item == null || item.InstanceId == 0UL || item.InstanceId == targetId || !IsCountedEnemy(item))
+					{
+						continue;
+					}
+					Vector3? pos = GetEntityWorldPosition(item);
+					if (pos.HasValue && Distance(blockedPos.Value, pos.Value) <= 5.0)
+					{
+						lock (_blockedTargetLock)
+						{
+							_blockedTargetUntilUtc[item.InstanceId] = until;
+						}
+						extra++;
+					}
+				}
+				if (extra > 0)
+				{
+					Log($"TARGET BLOCKED area: {extra} nearby enemy(ies) within 5u also skipped");
+				}
+			}
+					catch
+		{
+		}
+	}
+
+	private bool IsTargetBlocked(ulong instanceId)
+	{
+		if (instanceId == 0UL)
+		{
+			return false;
+		}
+		lock (_blockedTargetLock)
+		{
+			if (_blockedTargetUntilUtc.TryGetValue(instanceId, out DateTime until))
+			{
+				if (DateTime.UtcNow < until)
+				{
+					return true;
+				}
+				_blockedTargetUntilUtc.Remove(instanceId);
+			}
+		}
+		return false;
+	}
+
+	private bool IsWaitingForEntrance(IEntity entity)
+	{
+		try
+		{
+			if (entity == null)
+			{
+				return false;
+			}
+			long? raw = ReadPropertyLong(entity.GetProperty(AiWaitingForEntranceDid));
+			return raw.HasValue && raw.Value > 0L;
+		}
+		catch
+		{
+			return false;
+		}
+	}
+
+	// The game raises "Failed Action: <name> is blocked by the Door." as an
+	// alert pop-up. When the alert says a cast was blocked, out of range or
+	// had no line of sight, remember the currently selected target as blocked.
+	private void HandleGameAlert(IAddAlert alert)
+	{
+		try
+		{
+			if (alert == null)
+			{
+				return;
+			}
+			string title = alert.Title ?? "";
+			string desc = alert.Description ?? "";
+			string text = (title + " " + desc).Trim();
+			if (text.Length == 0)
+			{
+				return;
+			}
+			string lower = text.ToLowerInvariant();
+			bool blocked = lower.Contains("blocked") || lower.Contains("door") || lower.Contains("wall")
+				|| lower.Contains("line of sight") || lower.Contains("out of range") || lower.Contains("too far")
+				|| lower.Contains("can't see") || lower.Contains("cannot see") || lower.Contains("facing");
+			if (!blocked)
+			{
+				return;
+			}
+			Log($"ALERT: {title} | {desc}");
+			ulong targetId = _gameDataProvider?.GetSelectedObjectId() ?? 0UL;
+			if (targetId == 0UL)
+			{
+				return;
+			}
+			BlockTargetArea(targetId, DateTime.UtcNow.AddSeconds(AlertBlockSeconds));
+			Log($"TARGET BLOCKED [{_selectedObject?.Name ?? "?"}] id={targetId} by game message — skipping it for {AlertBlockSeconds:F0}s");
+		}
+		catch
+		{
 		}
 	}
 
@@ -5647,7 +5874,7 @@ catch { }
 		return false;
 	}
 
-	private bool FireAbility(RotationAbility ability, bool skipCooldown = false, ulong? targetId = null)
+	private bool FireAbility(RotationAbility ability, bool skipCooldown = false, ulong? targetId = null, bool requireInvoke = false)
 	{
 		if (!skipCooldown && IsOnCooldown(ability))
 		{
@@ -5703,6 +5930,12 @@ catch { }
 			{
 				Log("InvokeAction failed: " + ex.Message + " - falling back to input simulation");
 			}
+		}
+		// A targeted cast that was not allowed to change the selection must not
+		// fall through to key simulation, which would hit whatever is selected.
+		if (requireInvoke)
+		{
+			return false;
 		}
 		if (ability.CommandValue.HasValue && ability.CommandValue.Value != 0)
 		{
@@ -6462,13 +6695,13 @@ catch { }
 	{
 		if (_lastSuccessfulTick.HasValue && (DateTime.UtcNow - _lastSuccessfulTick.Value).TotalSeconds > 15)
 		{
-			_autocastTickRunning = false;
+			Interlocked.Exchange(ref _autocastTickRunning, 0);
 		}
-		if (_autocastTickRunning || _paused)
+		if (_paused || Interlocked.CompareExchange(ref _autocastTickRunning, 1, 0) != 0)
 		{
 			return;
 		}
-		_autocastTickRunning = true;
+		// guard acquired by Interlocked.CompareExchange above
 		try
 		{
 			DateTime utcNow = DateTime.UtcNow;
@@ -6582,7 +6815,7 @@ catch { }
 					if (flag)
 					{
 						IEntity entity2 = _currentEntity;
-						flag2 = entity2 == null || !entity2.HitPoints_Current.HasValue || entity2.HitPoints_Current.Value <= 0;
+						flag2 = entity2 != null && entity2.HitPoints_Current.HasValue && entity2.HitPoints_Current.Value <= 0;
 					}
 					else
 					{
@@ -6655,7 +6888,7 @@ catch { }
 								_lastPartyBuffTime[key] = utcNow;
 							}
 						}
-						else if (FireAbility(_pendingBuffAbility, skipCooldown: true))
+						else if (FireAbility(_pendingBuffAbility, skipCooldown: true, _pendingBuffTargetId, requireInvoke: true))
 						{
 							_pendingBuffAbility.LastFired = utcNow;
 							_lastBuffFireTime = utcNow;
@@ -6696,7 +6929,7 @@ catch { }
 							emergencyRevertId = currentSelection;
 						}
 					}
-					if (FireAbility(emergencyAbility, skipCooldown: true, emergencyTargetId))
+					if (FireAbility(emergencyAbility, skipCooldown: true, emergencyTargetId, requireInvoke: !needsSelection))
 					{
 						emergencyAbility.LastFired = utcNow;
 						Log($"EMERGENCY HEAL [{emergencyAbility.Name}] on {emergencyTargetId}" + (needsSelection ? " (via input simulation)" : " (no target swap)"));
@@ -6845,33 +7078,41 @@ catch { }
 							catch { }
 						foreach (IPartyMember item4 in readOnlyList2)
 							{
-								if (!item4.IsValid() || !item4.Connected() || item4.MaxHitPoints <= 0 || item4.HitPoints <= 0)
+								if (!item4.IsValid() || !item4.Connected() || item4.Id == 0UL)
 								{
 									if (verbose)
-										Log($"PARTY MEMBER [{item4?.Name}] skipped: invalid/zero hp ({item4?.HitPoints}/{item4?.MaxHitPoints})");
+										Log($"PARTY MEMBER [{item4?.Name}] skipped: invalid/not connected");
 									continue;
 								}
-								bool hasEntityMatch = partyEntityIds.TryGetValue(item4.Name, out var instId);
-								if (!hasEntityMatch && item4.Id != 0UL)
+								// Hydrated member entity gives live HP, temp HP and location.
+								// Fall back to the party roster values when it is not found.
+								IEntity entById = null;
+								try
 								{
-									try
+									entById = _gameDataProvider?.GetEntityAsync(item4.Id).ConfigureAwait(false).GetAwaiter().GetResult();
+									if (entById != null && entById.IsDeleted)
 									{
-										IEntity entById = _gameDataProvider?.GetEntityAsync(item4.Id).ConfigureAwait(false).GetAwaiter().GetResult();
-										if (entById != null)
-										{
-											instId = entById.InstanceId != 0UL ? entById.InstanceId : item4.Id;
-											if (!string.IsNullOrEmpty(entById.Name))
-												partyEntityIds[entById.Name] = instId;
-											hasEntityMatch = true;
-										}
+										entById = null;
 									}
-									catch { }
+								}
+								catch { }
+								ulong instId = item4.Id;
+								int partyHp = entById?.HitPoints_Current ?? item4.HitPoints;
+								int partyMaxHp = entById?.HitPoints_Max ?? item4.MaxHitPoints;
+								int partyTempHp = Math.Max(0, entById?.HitPoints_Temp ?? 0);
+								ILocation partyLoc = entById?.Location ?? item4.Location;
+								Vector3? partyFallbackPos = entById?.Position;
+								if (partyMaxHp <= 0 || partyHp <= 0)
+								{
+									if (verbose)
+										Log($"PARTY MEMBER [{item4.Name}] skipped: dead/invalid hp ({partyHp}/{partyMaxHp})");
+									continue;
 								}
 								if (verbose)
 								{
-									Log($"PARTY MEMBER [{item4.Name}] {item4.HitPoints}/{item4.MaxHitPoints} id={item4.Id} entity={(hasEntityMatch ? instId.ToString() : "none")}");
+									Log($"PARTY MEMBER [{item4.Name}] {partyHp}+{partyTempHp}tmp/{partyMaxHp} id={item4.Id} entity={(entById != null ? entById.InstanceId.ToString() : "none")}");
 								}
-								if (_config.HealRange > 0.0 && myPos.HasValue && GetWorldPosition(item4.Location, null) is Vector3 pPos)
+								if (_config.HealRange > 0.0 && myPos.HasValue && GetWorldPosition(partyLoc, partyFallbackPos) is Vector3 pPos)
 								{
 									double dx = myPos.Value.X - pPos.X;
 									double dy = myPos.Value.Y - pPos.Y;
@@ -6883,30 +7124,17 @@ catch { }
 										continue;
 									}
 								}
-								double num9 = (double)item4.HitPoints / (double)item4.MaxHitPoints * 100.0;
+								double num9 = (double)(partyHp + partyTempHp) / (double)partyMaxHp * 100.0;
 								double num10 = Math.Min(num9, 100.0);
 								for (int num11 = 0; num11 < Emergency.Count; num11++)
 								{
 									RotationAbility rotationAbility4 = Emergency[num11];
 									if (rotationAbility4.Autocast && rotationAbility4.ReferenceDid.HasValue && rotationAbility4.ReferenceDid != 0 && (!(rotationAbility4.HealScope != "Party") || !(rotationAbility4.HealScope != "Both")) && rotationAbility4.PartyHpThreshold > 0 && IsEmergencyHealReady(rotationAbility4, utcNow) && !(num10 > (double)rotationAbility4.PartyHpThreshold) && (rotationAbility4.PartyCountThreshold <= 0 || array2[num11] >= rotationAbility4.PartyCountThreshold))
 									{
-									if (!hasEntityMatch)
-									{
-										instId = item4.Id;
-										Log($"EMERGENCY PARTY [{item4.Name}] no nearby entity match - using party id {instId}");
-									}
-									else if (instId == 0UL && item4.Id != 0UL)
-									{
-										instId = item4.Id;
-									}
-									if (instId == 0UL)
-									{
-										continue;
-									}
 									_pendingEmergencyTargetId = instId;
 									_pendingEmergencyAbility = rotationAbility4;
 									_pendingTargetRevertId = null;
-									Log($"EMERGENCY PARTY targeting {item4.Name} HP={item4.HitPoints}/{item4.MaxHitPoints} ({num9:F1}% raw->{num10:F0}%) without changing target - will fire next tick targetId={instId}");
+									Log($"EMERGENCY PARTY targeting {item4.Name} HP={partyHp}+{partyTempHp}tmp/{partyMaxHp} ({num9:F1}% raw->{num10:F0}%) without changing target - will fire next tick targetId={instId}");
 										goto IL_1bed;
 									}
 								}
@@ -6940,7 +7168,16 @@ catch { }
 			// Measuring what a monster actually publishes must not depend on
 			// auto-targeting being switched on. The dump has its own throttle.
 			DumpEntityProperties(_currentEntity, _entities);
-			if (Rotation.Count > 0)
+			DumpNearbyDoors(_currentEntity, _entities);
+			if (Rotation.Count > 0 && IsTargetBlocked(_gameDataProvider?.GetSelectedObjectId() ?? 0UL))
+			{
+				if ((utcNow - _lastBlockedTargetLogUtc).TotalSeconds >= 2.0)
+				{
+					_lastBlockedTargetLogUtc = utcNow;
+					Log($"TARGET BLOCKED [{_selectedObject?.Name ?? "?"}] — holding rotation (cast refused by door/wall/range)");
+				}
+			}
+			else if (Rotation.Count > 0)
 			{
 				bool flag4 = _config?.AutocastRotationOnTarget ?? false;
 				if (_config.MeleeRangeEnabled && _logCount++ % 10 == 0)
@@ -7084,6 +7321,8 @@ catch { }
 					_pendingPressBaseRemaining = TryReadAbilityRemaining(rotationAbility6, out pressBaseline) ? pressBaseline : 0.0;
 					_pendingPressAbility = rotationAbility6;
 					_pendingPressUtc = DateTime.UtcNow;
+					_pendingPressTargetId = _gameDataProvider?.GetSelectedObjectId() ?? 0UL;
+					_pendingPressTargetName = _selectedObject?.Name ?? "";
 					Log("AUTOCAST [" + rotationAbility6.KeyLabel + "] " + rotationAbility6.Name);
 				}
 			}
@@ -7309,7 +7548,10 @@ catch { }
 													continue;
 												}
 											}
-											num22 = buffEntityIds.TryGetValue(item7.Name, out var buffInstId) ? buffInstId : item7.Id;
+											// Targetless cast: the member's id is passed straight to
+											// InvokeHotbar, the same way Healers Helper does it. No
+											// selection change and no entity/name lookup needed.
+											num22 = item7.Id;
 											break;
 										}
 									}
@@ -7317,14 +7559,10 @@ catch { }
 							}
 							if (num22.HasValue)
 							{
-								if (num22 != num20)
-								{
-									_gameDataProvider?.SelectObject(num22.Value);
-								}
 								_pendingBuffTargetId = num22;
 								_pendingBuffAbility = rotationAbility7;
-								_pendingBuffRevertId = ((num20.HasValue && num20 != num22) ? num20 : ((ulong?)null));
-								Log($"BUFF TARGET [{rotationAbility7.Name}] -> {((num22 == num21) ? "self" : "party member")} — will fire next tick");
+								_pendingBuffRevertId = null;
+								Log($"BUFF TARGET [{rotationAbility7.Name}] -> {((num22 == num21) ? "self" : "party member")} — will fire next tick (no target swap)");
 								break;
 							}
 							Log("SKIP BUFF [" + rotationAbility7.Name + "] — no valid target");
@@ -7353,7 +7591,7 @@ catch { }
 		}
 		finally
 		{
-			_autocastTickRunning = false;
+			Interlocked.Exchange(ref _autocastTickRunning, 0);
 			_lastSuccessfulTick = DateTime.UtcNow;
 		}
 	}
@@ -7580,7 +7818,7 @@ catch { }
 						}
 					}
 				}
-				if (current != null && current.InstanceId != 0L && (self == null || current.InstanceId != self.InstanceId) && IsCountedEnemy(current))
+				if (current != null && current.InstanceId != 0L && (self == null || current.InstanceId != self.InstanceId) && IsCountedEnemy(current) && !IsVisibilityRejected(current) && !IsTargetBlocked(current.InstanceId) && !IsLosBlocked(current, self))
 				{
 					bool dead = current.HitPoints_Current.HasValue && current.HitPoints_Current.Value <= 0;
 					if (!dead)
@@ -7633,6 +7871,11 @@ catch { }
 			_atRejNotEnemy = 0;
 			_atRejDead = 0;
 			_atRejNoPos = 0;
+			_atRejInvisible = 0;
+			_atRejBlocked = 0;
+			_atRejLosGeo = 0;
+			_atRejLosDoor = 0;
+			_atRejLosUnknown = 0;
 			IEntity entity2 = null;
 			bool preferByType = _config != null && _config.PreferChampionTargets;
 			double champNum = -1.0;
@@ -7670,7 +7913,7 @@ catch { }
 			if (entity2 == null)
 			{
 				IEntity entity3 = _selectedObject;
-				if (entity3 != null && entity3.InstanceId != entity.InstanceId && entity3.InstanceId != 0 && IsCountedEnemy(entity3) && (!entity3.HitPoints_Current.HasValue || entity3.HitPoints_Current.Value > 0))
+				if (entity3 != null && entity3.InstanceId != entity.InstanceId && entity3.InstanceId != 0 && IsCountedEnemy(entity3) && !IsVisibilityRejected(entity3) && !IsTargetBlocked(entity3.InstanceId) && !IsLosBlocked(entity3, entity) && (!entity3.HitPoints_Current.HasValue || entity3.HitPoints_Current.Value > 0))
 				{
 					Vector3? vector2 = entity3.Location?.Position;
 					if (vector2.HasValue)
@@ -7692,7 +7935,7 @@ catch { }
 			if ((DateTime.UtcNow - _lastAutoTargetDiagLogTime).TotalSeconds >= 2.0)
 			{
 				_lastAutoTargetDiagLogTime = DateTime.UtcNow;
-				Log($"AUTOTARGET [furthest] OK: scanned={((readOnlyCollection != null) ? readOnlyCollection.Count : 0)} picked={(entity2 == null ? "none" : "'" + entity2.Name + "' id=" + entity2.InstanceId + " dist=" + num2.ToString("F1"))} maxRange={num.ToString("F1")} rej: notEnemy={_atRejNotEnemy} dead={_atRejDead} noPos={_atRejNoPos}{VisibilityCensusReportDetailed(entity, entity2, readOnlyCollection)}");
+				Log($"AUTOTARGET [furthest] OK: scanned={((readOnlyCollection != null) ? readOnlyCollection.Count : 0)} picked={(entity2 == null ? "none" : "'" + entity2.Name + "' id=" + entity2.InstanceId + " dist=" + num2.ToString("F1"))} maxRange={num.ToString("F1")} rej: notEnemy={_atRejNotEnemy} dead={_atRejDead} noPos={_atRejNoPos} invisible={_atRejInvisible} blocked={_atRejBlocked} los={_atRejLosGeo}/{_atRejLosDoor}/{_atRejLosUnknown}{VisibilityCensusReportDetailed(entity, entity2, readOnlyCollection)}");
 			}
 		}
 		catch
@@ -7724,6 +7967,11 @@ catch { }
 			_atRejNotEnemy = 0;
 			_atRejDead = 0;
 			_atRejNoPos = 0;
+			_atRejInvisible = 0;
+			_atRejBlocked = 0;
+			_atRejLosGeo = 0;
+			_atRejLosDoor = 0;
+			_atRejLosUnknown = 0;
 			IEntity entity2 = null;
 			bool preferByType = _config != null && _config.PreferChampionTargets;
 			double champNum = double.MaxValue;
@@ -7761,7 +8009,7 @@ catch { }
 			if (entity2 == null)
 			{
 				IEntity entity3 = _selectedObject;
-				if (entity3 != null && entity3.InstanceId != entity.InstanceId && entity3.InstanceId != 0 && IsCountedEnemy(entity3) && (!entity3.HitPoints_Current.HasValue || entity3.HitPoints_Current.Value > 0))
+				if (entity3 != null && entity3.InstanceId != entity.InstanceId && entity3.InstanceId != 0 && IsCountedEnemy(entity3) && !IsVisibilityRejected(entity3) && !IsTargetBlocked(entity3.InstanceId) && !IsLosBlocked(entity3, entity) && (!entity3.HitPoints_Current.HasValue || entity3.HitPoints_Current.Value > 0))
 				{
 					Vector3? vector2 = entity3.Location?.Position;
 					if (vector2.HasValue)
@@ -7783,7 +8031,7 @@ catch { }
 			if ((DateTime.UtcNow - _lastAutoTargetDiagLogTime).TotalSeconds >= 2.0)
 			{
 				_lastAutoTargetDiagLogTime = DateTime.UtcNow;
-				Log($"AUTOTARGET [closest] OK: scanned={((readOnlyCollection != null) ? readOnlyCollection.Count : 0)} picked={(entity2 == null ? "none" : "'" + entity2.Name + "' id=" + entity2.InstanceId + " dist=" + num2.ToString("F1"))} maxRange={num.ToString("F1")} rej: notEnemy={_atRejNotEnemy} dead={_atRejDead} noPos={_atRejNoPos}{VisibilityCensusReportDetailed(entity, entity2, readOnlyCollection)}");
+				Log($"AUTOTARGET [closest] OK: scanned={((readOnlyCollection != null) ? readOnlyCollection.Count : 0)} picked={(entity2 == null ? "none" : "'" + entity2.Name + "' id=" + entity2.InstanceId + " dist=" + num2.ToString("F1"))} maxRange={num.ToString("F1")} rej: notEnemy={_atRejNotEnemy} dead={_atRejDead} noPos={_atRejNoPos} invisible={_atRejInvisible} blocked={_atRejBlocked} los={_atRejLosGeo}/{_atRejLosDoor}/{_atRejLosUnknown}{VisibilityCensusReportDetailed(entity, entity2, readOnlyCollection)}");
 			}
 		}
 		catch
@@ -7803,6 +8051,19 @@ catch { }
 			{
 				return b;
 			}
+			if (property.Value is string s)
+			{
+				long? parsedBool = ParsePropertyString(s);
+				if (parsedBool.HasValue)
+				{
+					return parsedBool.Value != 0L;
+				}
+				if (bool.TryParse(s.Trim(), out bool parsedFlag))
+				{
+					return parsedFlag;
+				}
+				return null;
+			}
 			if (property.Value is IConvertible)
 			{
 				return Convert.ToBoolean(property.Value);
@@ -7812,6 +8073,22 @@ catch { }
 		{
 		}
 		return null;
+	}
+
+	// Game property values can be plain text numbers or hex text such as
+	// "0x01" (for example AI_WaitingForEntrance). Parse both forms.
+	private static long? ParsePropertyString(string s)
+	{
+		if (string.IsNullOrWhiteSpace(s))
+		{
+			return null;
+		}
+		s = s.Trim();
+		if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+		{
+			return long.TryParse(s.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out long hex) ? hex : (long?)null;
+		}
+		return long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out long number) ? number : (long?)null;
 	}
 
 	private static long? ReadPropertyLong(IProperty property)
@@ -7824,7 +8101,11 @@ catch { }
 		{
 			if (property.Value is string s)
 			{
-				return long.TryParse(s, out long parsed) ? parsed : (long?)null;
+				return ParsePropertyString(s);
+			}
+			if (property.Value is bool b)
+			{
+				return b ? 1L : 0L;
 			}
 			if (property.Value is IConvertible)
 			{
@@ -7916,6 +8197,18 @@ catch { }
 	private int _atRejNotEnemy = 0;
 	private int _atRejDead = 0;
 	private int _atRejNoPos = 0;
+	private int _atRejInvisible = 0;
+	private int _atRejBlocked = 0;
+	private int _atRejLosGeo = 0;
+	private int _atRejLosDoor = 0;
+	private int _atRejLosUnknown = 0;
+	private int _atRejWaiting = 0;
+	private const uint ToggleStateDid = 0x100008B3u;
+	private const uint ToggleInTransitionDid = 0x10001162u;
+	private DateTime _lastLosLogUtc = DateTime.MinValue;
+	private DateTime _lastDoorDiagUtc = DateTime.MinValue;
+	private DateTime _cachedDoorScanUtc = DateTime.MinValue;
+	private IReadOnlyList<IEntity> _cachedDoors;
 
 	// Diagnostic only. Every creature carries its own "visibility to enemies"
 	// flag. Nobody has documented what actually drives it, so it is measured
@@ -7942,6 +8235,15 @@ catch { }
 		{
 			return -1;
 		}
+	}
+
+	// Reject only creatures the game explicitly marks as not visible to enemies
+	// (1 = invisible, 2 = concealed). Missing, 0 (not-set) and 3 (visible) pass.
+	// The property semantics are undocumented, so unknown values are never rejected.
+	private bool IsVisibilityRejected(IEntity entity)
+	{
+		int vis = ReadEnemyVisibility(entity);
+		return vis == 1 || vis == 2;
 	}
 
 	private static string VisibilityName(int value)
@@ -8043,6 +8345,7 @@ catch { }
 			if (target == null)
 			{
 				_lastPropertyDumpTime = DateTime.UtcNow.AddSeconds(-15.0);
+				DumpNearbyDoors(self, source);
 				return;
 			}
 			IPropertyCollection collection = target.GetCombinedPropertyCollection();
@@ -8088,6 +8391,99 @@ catch { }
 					flag = " <<< SELF";
 				}
 				Log($"  PROP 0x{did:X8} {did} {name} = {text}{flag}");
+			}
+		}
+		catch
+		{
+		}
+	}
+
+	// Diagnostic probe: logs door-like entities near the player (position and
+	// properties) so a real door check can be built from measured data.
+	private void DumpNearbyDoors(IEntity self, IReadOnlyCollection<IEntity> source)
+	{
+		try
+		{
+			if (source == null || self == null)
+			{
+				return;
+			}
+			if ((DateTime.UtcNow - _lastDoorDumpTime).TotalSeconds < 15.0)
+			{
+				return;
+			}
+			_lastDoorDumpTime = DateTime.UtcNow;
+			Vector3? selfPos = GetWorldPosition(self.Location, self.Position);
+			if (!selfPos.HasValue)
+			{
+				return;
+			}
+			foreach (IEntity item in source)
+			{
+				if (item == null || item.InstanceId == 0UL || item.IsDeleted || item.InstanceId == self.InstanceId)
+				{
+					continue;
+				}
+				bool isDoor = false;
+				uint? wt = null;
+				try
+				{
+					wt = item.WeeniePropertyCollection?.GetEnumProperty(287u)?.UInt32Value;
+					if (wt.HasValue && (WeenieType)wt.Value == WeenieType.Door)
+					{
+						isDoor = true;
+					}
+				}
+				catch
+				{
+				}
+				if (!isDoor && !string.IsNullOrEmpty(item.Name) && item.Name.IndexOf("door", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					isDoor = true;
+				}
+				if (!isDoor)
+				{
+					continue;
+				}
+				Vector3? pos = GetEntityWorldPosition(item);
+				if (!pos.HasValue)
+				{
+					continue;
+				}
+				double dist = Distance(selfPos.Value, pos.Value);
+				if (dist > 40.0)
+				{
+					continue;
+				}
+				DateTime last;
+				if (_doorDumpTimes.TryGetValue(item.InstanceId, out last) && (DateTime.UtcNow - last).TotalSeconds < 60.0)
+				{
+					continue;
+				}
+				_doorDumpTimes[item.InstanceId] = DateTime.UtcNow;
+				Log($"DOORDUMP '{item.Name}' id={item.InstanceId} type=0x{wt:X} dist={dist:F1} pos=({pos.Value.X:F1},{pos.Value.Y:F1},{pos.Value.Z:F1})");
+				IPropertyCollection collection = item.GetCombinedPropertyCollection();
+				if (collection?.Properties != null)
+				{
+					int dumped = 0;
+					foreach (IProperty property in collection.Properties)
+					{
+						if (property == null)
+						{
+							continue;
+						}
+						if (dumped >= 120)
+						{
+							Log("  DOORPROP ... truncated at 120");
+							break;
+						}
+						dumped++;
+						uint did = property.PropertyId;
+						string name = null;
+						try { name = _gameDataProvider?.PropertyMaster?.GetSafePropertyName(did); } catch { }
+						Log($"  DOORPROP 0x{did:X8} {did} {name} = {DescribePropertyValue(property)}");
+					}
+				}
 			}
 		}
 		catch
@@ -8360,8 +8756,196 @@ catch { }
 		return " vis: picked=" + VisibilityName(ReadEnemyVisibility(picked)) + " visible=" + num + " invisible=" + num2 + " concealed=" + num3 + " unknown=" + num4;
 	}
 
+	private static byte? ReadByteProperty(IProperty property)
+	{
+		if (property == null)
+		{
+			return null;
+		}
+		try
+		{
+			long? parsed = ReadPropertyLong(property);
+			if (parsed.HasValue)
+			{
+				return (byte)(parsed.Value & 0xFF);
+			}
+		}
+		catch
+		{
+		}
+		return null;
+	}
+
+	private IReadOnlyList<IEntity> GetDoorEntities()
+	{
+		DateTime now = DateTime.UtcNow;
+		if (_cachedDoors != null && (now - _cachedDoorScanUtc).TotalSeconds < 1.0)
+		{
+			return _cachedDoors;
+		}
+		List<IEntity> doors = new List<IEntity>();
+		try
+		{
+			IReadOnlyList<IEntity> list = _entities;
+			if (list != null)
+			{
+				foreach (IEntity item in list)
+				{
+					if (item == null || item.InstanceId == 0UL || item.IsDeleted)
+					{
+						continue;
+					}
+					try
+					{
+						uint? wt = item.WeeniePropertyCollection?.GetEnumProperty(287u)?.UInt32Value;
+						if (wt.HasValue && ((WeenieType)wt.Value == WeenieType.Door || wt.Value == 0x00090081u))
+						{
+							doors.Add(item);
+						}
+					}
+					catch
+					{
+					}
+				}
+			}
+		}
+		catch
+		{
+		}
+		_cachedDoors = doors;
+		_cachedDoorScanUtc = now;
+		return doors;
+	}
+
+	private bool DoorBlocksLine(IEntity self, IEntity target, Vector3 selfPos, Vector3 targetPos)
+	{
+		IReadOnlyList<IEntity> doors = GetDoorEntities();
+		if (doors == null || doors.Count == 0)
+		{
+			return false;
+		}
+		Vector3 a = new Vector3(selfPos.X, selfPos.Y, selfPos.Z + 1.2f);
+		Vector3 b = new Vector3(targetPos.X, targetPos.Y, targetPos.Z + 1.1f);
+		float dx = b.X - a.X;
+		float dy = b.Y - a.Y;
+		float dz = b.Z - a.Z;
+		float len2 = dx * dx + dy * dy;
+		if (len2 < 0.25f)
+		{
+			return false;
+		}
+		bool blocked = false;
+		foreach (IEntity door in doors)
+		{
+			try
+			{
+				Vector3? dp = GetEntityWorldPosition(door);
+				if (!dp.HasValue)
+				{
+					continue;
+				}
+				float t = ((dp.Value.X - a.X) * dx + (dp.Value.Y - a.Y) * dy) / len2;
+				if (t < 0.04f || t > 0.96f)
+				{
+					continue;
+				}
+				float px = a.X + dx * t;
+				float py = a.Y + dy * t;
+				float pz = a.Z + dz * t;
+				float perp = MathF.Sqrt((dp.Value.X - px) * (dp.Value.X - px) + (dp.Value.Y - py) * (dp.Value.Y - py));
+				if (perp > 1.4f)
+				{
+					continue;
+				}
+				if (MathF.Abs(dp.Value.Z + 1.0f - pz) > 3.5f)
+				{
+					continue;
+				}
+				byte? state = ReadByteProperty(door.GetProperty(ToggleStateDid));
+				byte? trans = ReadByteProperty(door.GetProperty(ToggleInTransitionDid));
+				bool open = state.HasValue && state.Value != 0;
+				if ((DateTime.UtcNow - _lastDoorDiagUtc).TotalSeconds >= 3.0)
+				{
+					_lastDoorDiagUtc = DateTime.UtcNow;
+					Vector3? local = door.Location?.Position;
+					Log($"LOS DOOR '{door.Name}' id={door.InstanceId} t={t:F2} perp={perp:F1} dz={dp.Value.Z + 1f - pz:F1} state={(state.HasValue ? state.Value.ToString() : "null")} trans={(trans.HasValue ? trans.Value.ToString() : "null")} local=({local?.X:F1},{local?.Y:F1},{local?.Z:F1}) heading=({door.RawHeading?.X:F2},{door.RawHeading?.Y:F2},{door.RawHeading?.Z:F2},{door.RawHeading?.W:F2}) -> {(open ? "OPEN" : "CLOSED")}");
+				}
+				if (!open)
+				{
+					blocked = true;
+				}
+			}
+			catch
+			{
+			}
+		}
+		return blocked;
+	}
+
+	private void LogLosBlocked(IEntity entity, Vector3 selfPos, Vector3 tgtPos, string what)
+	{
+		if ((DateTime.UtcNow - _lastLosLogUtc).TotalSeconds < 2.0)
+		{
+			return;
+		}
+		_lastLosLogUtc = DateTime.UtcNow;
+		Log($"AUTOTARGET LOS: {what} blocks '{entity?.Name}' id={entity?.InstanceId ?? 0UL} self=({selfPos.X:F1},{selfPos.Y:F1},{selfPos.Z:F1}) tgt=({tgtPos.X:F1},{tgtPos.Y:F1},{tgtPos.Z:F1})");
+	}
+
+	// True when a wall, object or closed door sits between the player and the target.
+	private bool IsLosBlocked(IEntity entity, IEntity self)
+	{
+		if (entity == null || self == null)
+		{
+			return false;
+		}
+		Vector3? selfPos = GetEntityWorldPosition(self);
+		Vector3? tgtPos = GetEntityWorldPosition(entity);
+		if (!selfPos.HasValue || !tgtPos.HasValue)
+		{
+			return false;
+		}
+		ILocation sl = self.Location;
+		if (sl == null)
+		{
+			return false;
+		}
+		WorldLos.Init(_gameDataProvider, Log);
+		ILocation tl = entity.Location;
+		byte tx = tl != null ? tl.LandblockX : sl.LandblockX;
+		byte ty = tl != null ? tl.LandblockY : sl.LandblockY;
+		WorldLos.LineResult terrain = WorldLos.CheckTerrain(selfPos.Value, tgtPos.Value, sl.Region, sl.LandblockX, sl.LandblockY, tx, ty);
+		if (terrain == WorldLos.LineResult.Blocked)
+		{
+			_atRejLosGeo++;
+			LogLosBlocked(entity, selfPos.Value, tgtPos.Value, "wall");
+			return true;
+		}
+		if (terrain == WorldLos.LineResult.Unknown)
+		{
+			_atRejLosUnknown++;
+		}
+		if (DoorBlocksLine(self, entity, selfPos.Value, tgtPos.Value))
+		{
+			_atRejLosDoor++;
+			LogLosBlocked(entity, selfPos.Value, tgtPos.Value, "door");
+			return true;
+		}
+		return false;
+	}
+
 	private bool TargetIsRejected(IEntity entity, IEntity self)
 	{
+		if (IsTargetBlocked(entity.InstanceId))
+		{
+			_atRejBlocked++;
+			return true;
+		}
+		if (IsVisibilityRejected(entity))
+		{
+			_atRejInvisible++;
+			return true;
+		}
 		if (!IsCountedEnemy(entity))
 		{
 			_atRejNotEnemy++;
@@ -8375,6 +8959,10 @@ catch { }
 		if (!(entity.Location?.Position).HasValue)
 		{
 			_atRejNoPos++;
+			return true;
+		}
+		if (IsLosBlocked(entity, self))
+		{
 			return true;
 		}
 		return false;
@@ -8477,7 +9065,7 @@ catch { }
 				// Canonical hostility test from the SDK enum: only MajorWeenieType.Monster
 				// (0x0001004F) is a monster. NPC (0x0000004F), RealNPC (0x0002004F),
 				// Player (0x0000001F) etc. must NOT be treated as enemies.
-				if ((weenieType.Value & (uint)MajorWeenieType.MajorTypeMask) == (uint)MajorWeenieType.Monster)
+				if ((weenieType.Value & (uint)MajorWeenieType.MajorTypeMask) == ((uint)MajorWeenieType.Monster & (uint)MajorWeenieType.MajorTypeMask) && (weenieType.Value & 0x10000u) != 0u)
 				{
 					return true;
 				}
@@ -9728,6 +10316,20 @@ catch { }
 		sw.WriteLine();
 	}
 
+	internal static void WriteAllTextAtomic(string path, string contents)
+	{
+		string tmp = path + ".tmp";
+		File.WriteAllText(tmp, contents);
+		if (File.Exists(path))
+		{
+			File.Replace(tmp, path, null);
+		}
+		else
+		{
+			File.Move(tmp, path);
+		}
+	}
+
 	internal void Log(string msg)
 	{
 		lock (_logLock)
@@ -9799,7 +10401,7 @@ catch { }
 			{
 				WriteIndented = true
 			});
-			File.WriteAllText(rotationPath, contents);
+			RotationHelperPlugin.WriteAllTextAtomic(rotationPath, contents);
 		}
 		catch
 		{
@@ -9848,7 +10450,7 @@ catch { }
 			{
 				WriteIndented = true
 			});
-			File.WriteAllText(buffPath, contents);
+			RotationHelperPlugin.WriteAllTextAtomic(buffPath, contents);
 		}
 		catch
 		{
@@ -9904,7 +10506,7 @@ catch { }
 			{
 				WriteIndented = true
 			});
-			File.WriteAllText(emergencyPath, contents);
+			RotationHelperPlugin.WriteAllTextAtomic(emergencyPath, contents);
 		}
 		catch
 		{
@@ -9935,7 +10537,7 @@ catch { }
 			{
 				Directory.CreateDirectory(directoryName);
 			}
-			File.WriteAllText(toggleBuffsPath, contents);
+			RotationHelperPlugin.WriteAllTextAtomic(toggleBuffsPath, contents);
 		}
 		catch
 		{

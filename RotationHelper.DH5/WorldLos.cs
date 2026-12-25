@@ -1,0 +1,568 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Numerics;
+using System.Threading;
+using VoK.Sdk;
+using VoK.Sdk.Common;
+using VoK.Sdk.Dat;
+using VoK.Sdk.Properties;
+using VoK.Sdk.Ddo;
+
+namespace RotationHelper;
+
+// Reads the DDO client map files (client_cell_<region>.dat) and rebuilds the
+// solid geometry of a landblock (terrain plus placed walls, pillars and other
+// objects). A straight line from the player to a monster that crosses a solid
+// triangle is blocked by a wall or object. Loading is done on a background
+// thread; until a block is ready the check answers "unknown" (not blocked).
+internal static class WorldLos
+{
+	public enum LineResult
+	{
+		Clear,
+		Blocked,
+		Unknown
+	}
+
+	private readonly struct Tri
+	{
+		public readonly Vector3 A;
+		public readonly Vector3 B;
+		public readonly Vector3 C;
+		public readonly float MinX;
+		public readonly float MaxX;
+		public readonly float MinY;
+		public readonly float MaxY;
+		public readonly float MinZ;
+		public readonly float MaxZ;
+
+		public Tri(Vector3 a, Vector3 b, Vector3 c)
+		{
+			A = a;
+			B = b;
+			C = c;
+			MinX = MathF.Min(a.X, MathF.Min(b.X, c.X));
+			MaxX = MathF.Max(a.X, MathF.Max(b.X, c.X));
+			MinY = MathF.Min(a.Y, MathF.Min(b.Y, c.Y));
+			MaxY = MathF.Max(a.Y, MathF.Max(b.Y, c.Y));
+			MinZ = MathF.Min(a.Z, MathF.Min(b.Z, c.Z));
+			MaxZ = MathF.Max(a.Z, MathF.Max(b.Z, c.Z));
+		}
+	}
+
+	private sealed class Block
+	{
+		public readonly Tri[] Walls;
+		public Block(Tri[] walls) { Walls = walls; }
+	}
+
+	private sealed class PhysData
+	{
+		public Vector3[] V = Array.Empty<Vector3>();
+		public ushort[] I = Array.Empty<ushort>();
+	}
+
+	private sealed class GeoLoader
+	{
+		private readonly string _folder;
+		private readonly Dictionary<string, IDatFile> _dats = new Dictionary<string, IDatFile>(StringComparer.OrdinalIgnoreCase);
+		private readonly Dictionary<string, HashSet<uint>> _ids = new Dictionary<string, HashSet<uint>>(StringComparer.OrdinalIgnoreCase);
+		private readonly Dictionary<uint, uint?> _setupByVis = new Dictionary<uint, uint?>();
+		private readonly Dictionary<uint, uint?> _physBySetup = new Dictionary<uint, uint?>();
+		private readonly Dictionary<uint, PhysData> _physById = new Dictionary<uint, PhysData>();
+		private readonly Dictionary<uint, (Vector3 min, Vector3 max)?> _boxBySetup = new Dictionary<uint, (Vector3, Vector3)?>();
+		private IPropertyMaster _pm;
+
+		public GeoLoader(string folder) { _folder = folder; }
+
+		private IPropertyMaster PropertyMaster()
+		{
+			return _pm ?? (_pm = PropertyMasterFactory.GetPropertyMaster((GameId)3, _folder));
+		}
+
+		private IDatFile Dat(string name)
+		{
+			if (_dats.TryGetValue(name, out IDatFile value)) return value;
+			string path = Path.Combine(_folder, name);
+			if (!File.Exists(path)) return null;
+			value = DatFactory.LoadDatFile(path);
+			_dats[name] = value;
+			_ids[name] = new HashSet<uint>(value.FileList.Select(f => f.Id));
+			return value;
+		}
+
+		private bool Has(string name, uint id)
+		{
+			return Dat(name) != null && _ids[name].Contains(id);
+		}
+
+		private static uint DataDid(byte region, byte x, byte y)
+		{
+			return (uint)(int.MinValue | (region << 16) | (x << 8) | y);
+		}
+
+		public static uint InfoDid(byte region, byte x, byte y)
+		{
+			return DataDid(region, x, y) | 0x200000u;
+		}
+
+		private IDatFile DatFor(uint id, byte region)
+		{
+			string[] order = (id >> 24) switch
+			{
+				128u => new string[1] { "client_cell_" + region + ".dat" },
+				71u => new string[2] { "client_gamelogic.dat", "client_general.dat" },
+				_ => new string[3] { "client_general.dat", "client_gamelogic.dat", "client_mesh.dat" }
+			};
+			foreach (string name in order)
+			{
+				if (Has(name, id)) return Dat(name);
+			}
+			return null;
+		}
+
+		private byte[] Bytes(uint id, byte region)
+		{
+			IDatFile dat = DatFor(id, region);
+			if (dat == null) return null;
+			try { return dat.GetFileContents(id); }
+			catch { return null; }
+		}
+
+		// Loads terrain and placed static entities for one landblock. Result is in
+		// world coordinates (landblock origin added) and contains solid triangles only.
+		public Tri[] LoadWalls(byte region, byte x, byte y, out string note)
+		{
+			note = "";
+			if (Dat("client_cell_" + region + ".dat") == null)
+			{
+				note = "no client_cell_" + region + ".dat";
+				return Array.Empty<Tri>();
+			}
+			List<Tri> tris = new List<Tri>(4096);
+			Vector3 origin = new Vector3(x * 160f, y * 160f, 0f);
+			try { LoadTerrain(region, x, y, origin, tris); }
+			catch (Exception ex) { note = "terrain: " + ex.GetType().Name; }
+			try { LoadEntities(region, x, y, origin, tris); }
+			catch (Exception ex) { note = (note.Length > 0 ? note + "; " : "") + "info: " + ex.GetType().Name; }
+			return tris.ToArray();
+		}
+
+		private static void AddTri(List<Tri> tris, Vector3 a, Vector3 b, Vector3 c)
+		{
+			Vector3 n = Vector3.Cross(b - a, c - a);
+			float len = n.Length();
+			if (len <= 1e-6f) return;
+			// Walkable floors/ground point up (normal Z > 0.68); everything else is solid.
+			if (n.Z / len > 0.68f) return;
+			tris.Add(new Tri(a, b, c));
+		}
+
+		private void LoadTerrain(byte region, byte x, byte y, Vector3 origin, List<Tri> tris)
+		{
+			byte[] data = Bytes(DataDid(region, x, y), region);
+			if (data == null || data.Length < 16) return;
+			using BinaryReader br = new BinaryReader(new MemoryStream(data));
+			br.ReadUInt32();
+			br.ReadUInt32();
+			br.ReadUInt32();
+			int num = (int)br.ReadUInt32();
+			int side = (int)Math.Round(Math.Sqrt(num));
+			if (side < 2 || side * side != num || 16 + num * 2 > data.Length) return;
+			ushort[] hm = new ushort[num];
+			for (int i = 0; i < num; i++) hm[i] = br.ReadUInt16();
+			float step = 160f / (side - 1);
+			for (int j = 0; j < side - 1; j++)
+			{
+				for (int k = 0; k < side - 1; k++)
+				{
+					Vector3 a = V(k, j);
+					Vector3 b = V(k + 1, j);
+					Vector3 c = V(k + 1, j + 1);
+					Vector3 d = V(k, j + 1);
+					AddTri(tris, a, b, c);
+					AddTri(tris, a, c, d);
+				}
+			}
+			Vector3 V(int cx, int cy)
+			{
+				return origin + new Vector3(cx * step, cy * step, hm[cx * side + cy] * 0.030517578f);
+			}
+		}
+
+		private void LoadEntities(byte region, byte x, byte y, Vector3 origin, List<Tri> tris)
+		{
+			IDatFile dat = Dat("client_cell_" + region + ".dat");
+			uint infoId = InfoDid(region, x, y);
+			if (dat == null || !Has("client_cell_" + region + ".dat", infoId)) return;
+			LandblockInfo info = LandblockInfo.Load(dat, PropertyMaster(), infoId);
+			if (info?.Entities == null) return;
+			foreach (EntityDesc entity in info.Entities)
+			{
+				if ((int)entity.EntityType.GetValueOrDefault() != 1 || (entity.VisualDescId ?? 0) == 0) continue;
+				uint? setupId = SetupIdFor(entity.VisualDescId.Value, region);
+				if (!setupId.HasValue) continue;
+				Vector3 offset = origin + (entity.Offset ?? Vector3.Zero);
+				Quaternion rot = entity.Rotation ?? Quaternion.Identity;
+				Vector3 scale = entity.Scale ?? Vector3.One;
+				uint? physId = PhysIdFor(setupId.Value, region);
+				PhysData phys = (physId.GetValueOrDefault() != 0) ? Phys(physId.Value, region) : null;
+				if (phys == null || phys.I.Length < 3)
+				{
+					var box = BoxFor(setupId.Value, region);
+					if (box.HasValue)
+					{
+						AddBox(tris, box.Value.min * scale, box.Value.max * scale, rot, offset);
+					}
+					continue;
+				}
+				for (int i = 0; i + 2 < phys.I.Length; i += 3)
+				{
+					int i0 = phys.I[i], i1 = phys.I[i + 1], i2 = phys.I[i + 2];
+					if (i0 < phys.V.Length && i1 < phys.V.Length && i2 < phys.V.Length)
+					{
+						AddTri(tris,
+							Vector3.Transform(phys.V[i0] * scale, rot) + offset,
+							Vector3.Transform(phys.V[i1] * scale, rot) + offset,
+							Vector3.Transform(phys.V[i2] * scale, rot) + offset);
+					}
+				}
+			}
+		}
+
+		private uint? SetupIdFor(uint visId, byte region)
+		{
+			if (_setupByVis.TryGetValue(visId, out uint? value)) return value;
+			uint? num = null;
+			IDatFile dat = DatFor(visId, region);
+			if (dat != null)
+			{
+				byte[] data = null;
+				try { data = dat.GetFileContents(visId); }
+				catch { }
+				if (data != null)
+				{
+					try
+					{
+						VisualDesc vd = VisualDesc.LoadVisualDescription(dat, visId);
+						AppearanceInfo ai = vd.AppearanceInfo;
+						uint? s = ai?.SetupDid;
+						if (!s.HasValue || s.GetValueOrDefault() == 0)
+						{
+							List<AppearanceInfo> infos = vd.SetupInfos;
+							if (infos != null && infos.Count > 0) s = infos[0].SetupDid;
+						}
+						if ((s ?? 0) != 0) num = s;
+					}
+					catch { }
+					if (!num.HasValue)
+					{
+						num = ScanForId(data, 31, 8, false, region) ?? ScanForId(data, 4, 8, false, region);
+					}
+				}
+			}
+			if (num.HasValue && num.Value >> 24 == 31)
+			{
+				byte[] data2 = Bytes(num.Value, region);
+				if (data2 != null)
+				{
+					num = ScanForId(data2, 4, 8, true, region) ?? ScanForId(data2, 4, 8, false, region) ?? num;
+				}
+			}
+			if (num.HasValue && num.Value >> 24 != 4) num = null;
+			_setupByVis[visId] = num;
+			return num;
+		}
+
+		private uint? PhysIdFor(uint setupId, byte region)
+		{
+			if (_physBySetup.TryGetValue(setupId, out uint? value)) return value;
+			uint? num = null;
+			IDatFile dat = DatFor(setupId, region);
+			if (dat != null)
+			{
+				try
+				{
+					Setup setup = Setup.Load(dat, setupId, PropertyMaster());
+					if (setup.PhysicsMeshId != 0) num = setup.PhysicsMeshId;
+				}
+				catch { }
+				if (!num.HasValue)
+				{
+					byte[] data = null;
+					try { data = dat.GetFileContents(setupId); }
+					catch { }
+					if (data != null)
+					{
+						num = ScanForId(data, 102, 4, true, region) ?? ScanForId(data, 102, 4, false, region);
+					}
+				}
+			}
+			_physBySetup[setupId] = num;
+			return num;
+		}
+
+		private (Vector3 min, Vector3 max)? BoxFor(uint setupId, byte region)
+		{
+			if (_boxBySetup.TryGetValue(setupId, out var value)) return value;
+			(Vector3 min, Vector3 max)? result = null;
+			IDatFile dat = DatFor(setupId, region);
+			if (dat != null)
+			{
+				try
+				{
+					BoundingBox box = Setup.Load(dat, setupId, PropertyMaster()).BoundingBox;
+					if (box != null)
+					{
+						Vector3 size = box.Max - box.Min;
+						if (size.X > 0.05f && size.Y > 0.05f && size.Z > 0.05f && size.X < 400f && size.Y < 400f && size.Z < 400f)
+						{
+							result = (box.Min, box.Max);
+						}
+					}
+				}
+				catch { }
+			}
+			_boxBySetup[setupId] = result;
+			return result;
+		}
+
+		private static void AddBox(List<Tri> tris, Vector3 lo, Vector3 hi, Quaternion rot, Vector3 off)
+		{
+			Vector3 V(float px, float py, float pz) => Vector3.Transform(new Vector3(px, py, pz), rot) + off;
+			Vector3 a = V(lo.X, lo.Y, lo.Z);
+			Vector3 b = V(hi.X, lo.Y, lo.Z);
+			Vector3 c = V(lo.X, hi.Y, lo.Z);
+			Vector3 d = V(hi.X, hi.Y, lo.Z);
+			Vector3 e = V(lo.X, lo.Y, hi.Z);
+			Vector3 f = V(hi.X, lo.Y, hi.Z);
+			Vector3 g = V(lo.X, hi.Y, hi.Z);
+			Vector3 h = V(hi.X, hi.Y, hi.Z);
+			AddTri(tris, e, f, h); AddTri(tris, e, h, g);
+			AddTri(tris, a, d, b); AddTri(tris, a, c, d);
+			AddTri(tris, a, b, f); AddTri(tris, a, f, e);
+			AddTri(tris, c, h, d); AddTri(tris, c, g, h);
+			AddTri(tris, a, e, g); AddTri(tris, a, g, c);
+			AddTri(tris, b, d, h); AddTri(tris, b, h, f);
+		}
+
+		private PhysData Phys(uint id, byte region)
+		{
+			if (_physById.TryGetValue(id, out PhysData cached)) return cached;
+			PhysData result = null;
+			byte[] data = Bytes(id, region);
+			if (data != null)
+			{
+				foreach (bool flag in new bool[2] { true, false })
+				{
+					try
+					{
+						using BinaryReader br = new BinaryReader(new MemoryStream(data));
+						if (br.ReadUInt32() != id) br.BaseStream.Position = 0L;
+						PhysicsMesh mesh = new PhysicsMesh(id, br, flag);
+						if (mesh.Vertices == null || mesh.Vertices.Count <= 0) continue;
+						if (mesh.Triangles != null && mesh.Triangles.Count > 0)
+						{
+							ushort[] idx = new ushort[mesh.Triangles.Count * 3];
+							for (int j = 0; j < mesh.Triangles.Count; j++)
+							{
+								Triangle t = mesh.Triangles[j];
+								idx[j * 3] = t.a1;
+								idx[j * 3 + 1] = t.a2;
+								idx[j * 3 + 2] = t.a3;
+							}
+							result = new PhysData { V = mesh.Vertices.ToArray(), I = idx };
+							break;
+						}
+					}
+					catch { }
+				}
+			}
+			_physById[id] = result;
+			return result;
+		}
+
+		private uint? ScanForId(byte[] bytes, byte prefix, int from, bool aligned, byte region)
+		{
+			int step = aligned ? 4 : 1;
+			for (int i = from; i + 4 <= bytes.Length; i += step)
+			{
+				if (bytes[i + 3] == prefix)
+				{
+					uint id = BitConverter.ToUInt32(bytes, i);
+					if (DatFor(id, region) != null) return id;
+				}
+			}
+			return null;
+		}
+	}
+
+	private static GeoLoader _loader;
+	private static string _folder;
+	private static Action<string> _log;
+	private static readonly ConcurrentDictionary<uint, Block> _ready = new ConcurrentDictionary<uint, Block>();
+	private static readonly ConcurrentDictionary<uint, byte> _loading = new ConcurrentDictionary<uint, byte>();
+	private static readonly ConcurrentQueue<uint> _queue = new ConcurrentQueue<uint>();
+	private static bool _initTried;
+	private static int _workerState;
+	private static int _blockSeq;
+
+	private static uint Key(byte region, byte x, byte y)
+	{
+		return (uint)((region << 16) | (x << 8) | y);
+	}
+
+	// Must be called once before any check. Returns false when client data is unavailable.
+	public static bool Init(IDdoGameDataProvider provider, Action<string> log)
+	{
+		string folder = null;
+		try { folder = provider?.ClientFolder; } catch { }
+		return InitFolder(folder, log);
+	}
+
+	public static bool InitFolder(string folder, Action<string> log)
+	{
+		if (_loader != null) return true;
+		if (_initTried) return false;
+		_initTried = true;
+		if (string.IsNullOrWhiteSpace(folder) || !File.Exists(Path.Combine(folder, "client_cell_1.dat")))
+		{
+			log?.Invoke("LOS: client map files not found (folder '" + folder + "') - wall check off");
+			_loader = null;
+			_folder = null;
+			if (!string.IsNullOrEmpty(folder)) _folder = folder;
+			return false;
+		}
+		_log = log;
+		_folder = folder;
+		_loader = new GeoLoader(folder);
+		if (Interlocked.CompareExchange(ref _workerState, 1, 0) == 0)
+		{
+			Thread t = new Thread(WorkerLoop) { IsBackground = true, Name = "RotationHelperMapGeometry" };
+			t.Start();
+		}
+		log?.Invoke("LOS: wall check on, client files at " + folder);
+		return true;
+	}
+
+	private static void Enqueue(byte region, byte x, byte y)
+	{
+		if (_loader == null) return;
+		uint key = Key(region, x, y);
+		if (_ready.ContainsKey(key)) return;
+		if (_loading.TryAdd(key, 1)) _queue.Enqueue(key);
+	}
+
+	private static void WorkerLoop()
+	{
+		while (true)
+		{
+			try
+			{
+				if (!_queue.TryDequeue(out uint key))
+				{
+					Thread.Sleep(50);
+					continue;
+				}
+				_loading.TryRemove(key, out _);
+				if (_ready.ContainsKey(key)) continue;
+				byte region = (byte)((key >> 16) & 0xFF);
+				byte x = (byte)((key >> 8) & 0xFF);
+				byte y = (byte)(key & 0xFF);
+				try
+				{
+					Tri[] walls = _loader.LoadWalls(region, x, y, out string note);
+					_ready[key] = new Block(walls);
+					if (walls.Length == 0)
+					{
+						_log?.Invoke($"LOS: landblock {region}/{x}/{y} has no solid geometry ({note})");
+					}
+				}
+				catch (Exception ex)
+				{
+					_ready[key] = new Block(Array.Empty<Tri>());
+					_log?.Invoke($"LOS: landblock {region}/{x}/{y} failed: {ex.GetType().Name}: {ex.Message}");
+				}
+				int count = Interlocked.Increment(ref _blockSeq);
+				if (count == 1 || count % 20 == 0)
+				{
+					_log?.Invoke($"LOS: geometry cached {_ready.Count} landblock(s), {count} loaded this session");
+				}
+			}
+			catch
+			{
+				Thread.Sleep(100);
+			}
+		}
+	}
+
+	private static bool SegmentHits(Vector3 p, Vector3 q, Tri t)
+	{
+		float dMinX = MathF.Min(p.X, q.X) - 0.02f, dMaxX = MathF.Max(p.X, q.X) + 0.02f;
+		if (t.MaxX < dMinX || t.MinX > dMaxX) return false;
+		float dMinY = MathF.Min(p.Y, q.Y) - 0.02f, dMaxY = MathF.Max(p.Y, q.Y) + 0.02f;
+		if (t.MaxY < dMinY || t.MinY > dMaxY) return false;
+		float dMinZ = MathF.Min(p.Z, q.Z) - 0.02f, dMaxZ = MathF.Max(p.Z, q.Z) + 0.02f;
+		if (t.MaxZ < dMinZ || t.MinZ > dMaxZ) return false;
+		Vector3 d = q - p;
+		Vector3 e1 = t.B - t.A;
+		Vector3 e2 = t.C - t.A;
+		Vector3 h = Vector3.Cross(d, e2);
+		float det = Vector3.Dot(e1, h);
+		if (MathF.Abs(det) < 1e-7f) return false;
+		float inv = 1f / det;
+		Vector3 s = p - t.A;
+		float u = Vector3.Dot(s, h) * inv;
+		if (u < -1e-4f || u > 1.0001f) return false;
+		Vector3 qv = Vector3.Cross(s, e1);
+		float v = Vector3.Dot(d, qv) * inv;
+		if (v < -1e-4f || u + v > 1.0001f) return false;
+		float dist = Vector3.Dot(e2, qv) * inv;
+		return dist > 0.001f && dist < 0.999f;
+	}
+
+	private static bool BlockHasWallBetween(Block block, Vector3 p, Vector3 q)
+	{
+		Tri[] walls = block.Walls;
+		for (int i = 0; i < walls.Length; i++)
+		{
+			if (SegmentHits(p, q, walls[i])) return true;
+		}
+		return false;
+	}
+
+	// Tests the straight line between two world points against the static map
+	// geometry of the given landblock(s). Answers Unknown while data is loading.
+	public static LineResult CheckTerrain(Vector3 from, Vector3 to, byte region, byte bx, byte by, byte tx, byte ty)
+	{
+		if (_loader == null)
+		{
+			if (_folder != null)
+			{
+				// Init failed earlier (no map files for this install); do not retry every tick.
+				return LineResult.Unknown;
+			}
+			return LineResult.Unknown;
+		}
+		float len = Vector3.Distance(from, to);
+		if (len < 0.5f) return LineResult.Clear;
+		// Chest height line so the check ignores things lying on the floor.
+		Vector3 p = new Vector3(from.X, from.Y, from.Z + 1.2f);
+		Vector3 q = new Vector3(to.X, to.Y, to.Z + 1.1f);
+		uint k0 = Key(region, bx, by);
+		uint k1 = Key(region, tx, ty);
+		Block b0 = null;
+		Block b1 = null;
+		bool ready0 = _ready.TryGetValue(k0, out b0);
+		bool ready1 = k0 == k1 || _ready.TryGetValue(k1, out b1);
+		if (!ready0) Enqueue(region, bx, by);
+		if (k1 != k0 && !_ready.ContainsKey(k1)) Enqueue(region, tx, ty);
+		if (!ready0 || !ready1) return LineResult.Unknown;
+		if (b0 != null && BlockHasWallBetween(b0, p, q)) return LineResult.Blocked;
+		if (k1 != k0 && b1 != null && BlockHasWallBetween(b1, p, q)) return LineResult.Blocked;
+		return LineResult.Clear;
+	}
+}
