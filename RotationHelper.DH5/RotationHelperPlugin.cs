@@ -3591,8 +3591,8 @@ catch { }
 	private readonly Dictionary<ulong, DateTime> _blockedTargetUntilUtc = new Dictionary<ulong, DateTime>();
 	private DateTime _lastBlockedTargetLogUtc = DateTime.MinValue;
 	private const int TargetBlockDropThreshold = 2;
-	private const double TargetBlockSeconds = 8.0;
-	private const double AlertBlockSeconds = 20.0;
+	private const double TargetBlockSeconds = 4.0;
+	private const double AlertBlockSeconds = 5.0;
 	private DateTime _lastDoorDumpTime = DateTime.MinValue;
 	private readonly Dictionary<ulong, DateTime> _doorDumpTimes = new Dictionary<ulong, DateTime>();
 	private readonly object _blockedTargetLock = new object();
@@ -5271,9 +5271,11 @@ catch { }
 				return;
 			}
 			string lower = text.ToLowerInvariant();
+			// "not facing" is a turn problem, not a wall. It must not block the
+			// target, or auto-target skips a visible mob for the whole timer.
 			bool blocked = lower.Contains("blocked") || lower.Contains("door") || lower.Contains("wall")
 				|| lower.Contains("line of sight") || lower.Contains("out of range") || lower.Contains("too far")
-				|| lower.Contains("can't see") || lower.Contains("cannot see") || lower.Contains("facing");
+				|| lower.Contains("can't see") || lower.Contains("cannot see");
 			if (!blocked)
 			{
 				return;
