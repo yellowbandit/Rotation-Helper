@@ -56,7 +56,25 @@ internal static class WorldLos
 	private sealed class Block
 	{
 		public readonly Tri[] Walls;
-		public Block(Tri[] walls) { Walls = walls; }
+		public readonly float MinX, MaxX, MinY, MaxY, MinZ, MaxZ;
+		public Block(Tri[] walls)
+		{
+			Walls = walls ?? Array.Empty<Tri>();
+			float minX = float.MaxValue, minY = float.MaxValue, minZ = float.MaxValue;
+			float maxX = float.MinValue, maxY = float.MinValue, maxZ = float.MinValue;
+			for (int i = 0; i < Walls.Length; i++)
+			{
+				Tri t = Walls[i];
+				if (t.MinX < minX) minX = t.MinX;
+				if (t.MinY < minY) minY = t.MinY;
+				if (t.MinZ < minZ) minZ = t.MinZ;
+				if (t.MaxX > maxX) maxX = t.MaxX;
+				if (t.MaxY > maxY) maxY = t.MaxY;
+				if (t.MaxZ > maxZ) maxZ = t.MaxZ;
+			}
+			MinX = minX; MinY = minY; MinZ = minZ;
+			MaxX = maxX; MaxY = maxY; MaxZ = maxZ;
+		}
 	}
 
 	private sealed class PhysData
@@ -534,17 +552,66 @@ internal static class WorldLos
 		return false;
 	}
 
-	// Tests the straight line between two world points against the static map
-	// geometry of the given landblock(s). Answers Unknown while data is loading.
+	// True when the segment p-q enters the axis-aligned box (slab test).
+	private static bool SegmentTouchesBox(Vector3 p, Vector3 q, Block b)
+	{
+		float t0 = 0f, t1 = 1f;
+		if (!Slab(p.X, q.X - p.X, b.MinX, b.MaxX, ref t0, ref t1)) return false;
+		if (!Slab(p.Y, q.Y - p.Y, b.MinY, b.MaxY, ref t0, ref t1)) return false;
+		if (!Slab(p.Z, q.Z - p.Z, b.MinZ, b.MaxZ, ref t0, ref t1)) return false;
+		return true;
+	}
+
+	private static bool Slab(float start, float dir, float min, float max, ref float t0, ref float t1)
+	{
+		if (MathF.Abs(dir) < 1e-6f)
+		{
+			return start >= min && start <= max;
+		}
+		float a = (min - start) / dir;
+		float b = (max - start) / dir;
+		if (a > b) { float tmp = a; a = b; b = tmp; }
+		if (a > t0) t0 = a;
+		if (b < t1) t1 = b;
+		return t0 <= t1;
+	}
+
+	private static byte ClampBlock(float world)
+	{
+		int v = (int)MathF.Floor(world / 160f);
+		if (v < 0) return 0;
+		if (v > 255) return 255;
+		return (byte)v;
+	}
+
+	// Queues a block and its 8 neighbours. Empty blocks load fast, and this
+	// finds the block that really holds the geometry even when the game's
+	// landblock number is offset from the geometry grid.
+	private static void EnqueueAround(byte region, byte x, byte y)
+	{
+		for (int dx = -1; dx <= 1; dx++)
+		{
+			int nx = x + dx;
+			if (nx < 0 || nx > 255) continue;
+			for (int dy = -1; dy <= 1; dy++)
+			{
+				int ny = y + dy;
+				if (ny < 0 || ny > 255) continue;
+				Enqueue(region, (byte)nx, (byte)ny);
+			}
+		}
+	}
+
+	// Tests the straight line between two world points against every map
+	// block that is already loaded, whatever its landblock number is. The
+	// game's Location landblock numbers do not always match the block that
+	// holds the geometry, so the block numbers only decide which blocks to
+	// load, not which blocks to test. Answers Unknown when no loaded block
+	// covers the line yet; the requested blocks are queued in that case.
 	public static LineResult CheckTerrain(Vector3 from, Vector3 to, byte region, byte bx, byte by, byte tx, byte ty)
 	{
 		if (_loader == null)
 		{
-			if (_folder != null)
-			{
-				// Init failed earlier (no map files for this install); do not retry every tick.
-				return LineResult.Unknown;
-			}
 			return LineResult.Unknown;
 		}
 		float len = Vector3.Distance(from, to);
@@ -552,17 +619,21 @@ internal static class WorldLos
 		// Chest height line so the check ignores things lying on the floor.
 		Vector3 p = new Vector3(from.X, from.Y, from.Z + 1.2f);
 		Vector3 q = new Vector3(to.X, to.Y, to.Z + 1.1f);
-		uint k0 = Key(region, bx, by);
-		uint k1 = Key(region, tx, ty);
-		Block b0 = null;
-		Block b1 = null;
-		bool ready0 = _ready.TryGetValue(k0, out b0);
-		bool ready1 = k0 == k1 || _ready.TryGetValue(k1, out b1);
-		if (!ready0) Enqueue(region, bx, by);
-		if (k1 != k0 && !_ready.ContainsKey(k1)) Enqueue(region, tx, ty);
-		if (!ready0 || !ready1) return LineResult.Unknown;
-		if (b0 != null && BlockHasWallBetween(b0, p, q)) return LineResult.Blocked;
-		if (k1 != k0 && b1 != null && BlockHasWallBetween(b1, p, q)) return LineResult.Blocked;
-		return LineResult.Clear;
+		bool covered = false;
+		foreach (KeyValuePair<uint, Block> kv in _ready)
+		{
+			Block b = kv.Value;
+			if (b == null || b.Walls.Length == 0) continue;
+			if (!SegmentTouchesBox(p, q, b)) continue;
+			covered = true;
+			if (BlockHasWallBetween(b, p, q)) return LineResult.Blocked;
+		}
+		if (covered) return LineResult.Clear;
+		// Nothing loaded covers this line yet. Queue likely blocks.
+		EnqueueAround(region, bx, by);
+		EnqueueAround(region, tx, ty);
+		EnqueueAround(region, ClampBlock(from.X), ClampBlock(from.Y));
+		EnqueueAround(region, ClampBlock(to.X), ClampBlock(to.Y));
+		return LineResult.Unknown;
 	}
 }

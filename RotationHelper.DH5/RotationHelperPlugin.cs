@@ -8963,6 +8963,14 @@ catch { }
 			_atRejNoPos++;
 			return true;
 		}
+		// An object with no real position (0,0,0) cannot be seen or cast at.
+		// A line check to the world origin would always hit a wall, so skip it here.
+		Vector3? worldPos = GetEntityWorldPosition(entity);
+		if (!worldPos.HasValue || (MathF.Abs(worldPos.Value.X) < 1f && MathF.Abs(worldPos.Value.Y) < 1f))
+		{
+			_atRejNoPos++;
+			return true;
+		}
 		if (IsLosBlocked(entity, self))
 		{
 			return true;
