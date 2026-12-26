@@ -56,15 +56,30 @@ internal static class WorldLos
 	private sealed class Block
 	{
 		public readonly Tri[] Walls;
+		// Up-facing surfaces (ground, stairs, walkways). A line that comes
+		// from below and passes through one of them hits the underside of a
+		// floor, so it must count as blocked too.
+		public readonly Tri[] Floors;
 		public readonly float MinX, MaxX, MinY, MaxY, MinZ, MaxZ;
-		public Block(Tri[] walls)
+		public Block(Tri[] walls, Tri[] floors)
 		{
 			Walls = walls ?? Array.Empty<Tri>();
+			Floors = floors ?? Array.Empty<Tri>();
 			float minX = float.MaxValue, minY = float.MaxValue, minZ = float.MaxValue;
 			float maxX = float.MinValue, maxY = float.MinValue, maxZ = float.MinValue;
 			for (int i = 0; i < Walls.Length; i++)
 			{
 				Tri t = Walls[i];
+				if (t.MinX < minX) minX = t.MinX;
+				if (t.MinY < minY) minY = t.MinY;
+				if (t.MinZ < minZ) minZ = t.MinZ;
+				if (t.MaxX > maxX) maxX = t.MaxX;
+				if (t.MaxY > maxY) maxY = t.MaxY;
+				if (t.MaxZ > maxZ) maxZ = t.MaxZ;
+			}
+			for (int i = 0; i < Floors.Length; i++)
+			{
+				Tri t = Floors[i];
 				if (t.MinX < minX) minX = t.MinX;
 				if (t.MinY < minY) minY = t.MinY;
 				if (t.MinZ < minZ) minZ = t.MinZ;
@@ -152,34 +167,39 @@ internal static class WorldLos
 
 		// Loads terrain and placed static entities for one landblock. Result is in
 		// world coordinates (landblock origin added) and contains solid triangles only.
-		public Tri[] LoadWalls(byte region, byte x, byte y, out string note)
+		public Tri[] LoadWalls(byte region, byte x, byte y, out Tri[] floors, out string note)
 		{
 			note = "";
+			floors = Array.Empty<Tri>();
 			if (Dat("client_cell_" + region + ".dat") == null)
 			{
 				note = "no client_cell_" + region + ".dat";
 				return Array.Empty<Tri>();
 			}
 			List<Tri> tris = new List<Tri>(4096);
+			List<Tri> floorsList = new List<Tri>(1024);
 			Vector3 origin = new Vector3(x * 160f, y * 160f, 0f);
-			try { LoadTerrain(region, x, y, origin, tris); }
+			try { LoadTerrain(region, x, y, origin, tris, floorsList); }
 			catch (Exception ex) { note = "terrain: " + ex.GetType().Name; }
-			try { LoadEntities(region, x, y, origin, tris); }
+			try { LoadEntities(region, x, y, origin, tris, floorsList); }
 			catch (Exception ex) { note = (note.Length > 0 ? note + "; " : "") + "info: " + ex.GetType().Name; }
+			floors = floorsList.ToArray();
 			return tris.ToArray();
 		}
 
-		private static void AddTri(List<Tri> tris, Vector3 a, Vector3 b, Vector3 c)
+		// Flat surfaces (normal nearly vertical) are floors/ground, whichever way
+		// the mesh winding faces. They are kept apart because they only block a
+		// line that comes from below.
+		private static void AddTri(List<Tri> tris, List<Tri> floors, Vector3 a, Vector3 b, Vector3 c)
 		{
 			Vector3 n = Vector3.Cross(b - a, c - a);
 			float len = n.Length();
 			if (len <= 1e-6f) return;
-			// Walkable floors/ground point up (normal Z > 0.68); everything else is solid.
-			if (n.Z / len > 0.68f) return;
-			tris.Add(new Tri(a, b, c));
+			if (MathF.Abs(n.Z) / len > 0.68f) floors.Add(new Tri(a, b, c));
+			else tris.Add(new Tri(a, b, c));
 		}
 
-		private void LoadTerrain(byte region, byte x, byte y, Vector3 origin, List<Tri> tris)
+		private void LoadTerrain(byte region, byte x, byte y, Vector3 origin, List<Tri> tris, List<Tri> floors)
 		{
 			byte[] data = Bytes(DataDid(region, x, y), region);
 			if (data == null || data.Length < 16) return;
@@ -201,8 +221,8 @@ internal static class WorldLos
 					Vector3 b = V(k + 1, j);
 					Vector3 c = V(k + 1, j + 1);
 					Vector3 d = V(k, j + 1);
-					AddTri(tris, a, b, c);
-					AddTri(tris, a, c, d);
+					AddTri(tris, floors, a, b, c);
+					AddTri(tris, floors, a, c, d);
 				}
 			}
 			Vector3 V(int cx, int cy)
@@ -211,7 +231,7 @@ internal static class WorldLos
 			}
 		}
 
-		private void LoadEntities(byte region, byte x, byte y, Vector3 origin, List<Tri> tris)
+		private void LoadEntities(byte region, byte x, byte y, Vector3 origin, List<Tri> tris, List<Tri> floors)
 		{
 			IDatFile dat = Dat("client_cell_" + region + ".dat");
 			uint infoId = InfoDid(region, x, y);
@@ -233,7 +253,7 @@ internal static class WorldLos
 					var box = BoxFor(setupId.Value, region);
 					if (box.HasValue)
 					{
-						AddBox(tris, box.Value.min * scale, box.Value.max * scale, rot, offset);
+						AddBox(tris, floors, box.Value.min * scale, box.Value.max * scale, rot, offset);
 					}
 					continue;
 				}
@@ -242,7 +262,7 @@ internal static class WorldLos
 					int i0 = phys.I[i], i1 = phys.I[i + 1], i2 = phys.I[i + 2];
 					if (i0 < phys.V.Length && i1 < phys.V.Length && i2 < phys.V.Length)
 					{
-						AddTri(tris,
+						AddTri(tris, floors,
 							Vector3.Transform(phys.V[i0] * scale, rot) + offset,
 							Vector3.Transform(phys.V[i1] * scale, rot) + offset,
 							Vector3.Transform(phys.V[i2] * scale, rot) + offset);
@@ -348,7 +368,7 @@ internal static class WorldLos
 			return result;
 		}
 
-		private static void AddBox(List<Tri> tris, Vector3 lo, Vector3 hi, Quaternion rot, Vector3 off)
+		private static void AddBox(List<Tri> tris, List<Tri> floors, Vector3 lo, Vector3 hi, Quaternion rot, Vector3 off)
 		{
 			Vector3 V(float px, float py, float pz) => Vector3.Transform(new Vector3(px, py, pz), rot) + off;
 			Vector3 a = V(lo.X, lo.Y, lo.Z);
@@ -359,12 +379,12 @@ internal static class WorldLos
 			Vector3 f = V(hi.X, lo.Y, hi.Z);
 			Vector3 g = V(lo.X, hi.Y, hi.Z);
 			Vector3 h = V(hi.X, hi.Y, hi.Z);
-			AddTri(tris, e, f, h); AddTri(tris, e, h, g);
-			AddTri(tris, a, d, b); AddTri(tris, a, c, d);
-			AddTri(tris, a, b, f); AddTri(tris, a, f, e);
-			AddTri(tris, c, h, d); AddTri(tris, c, g, h);
-			AddTri(tris, a, e, g); AddTri(tris, a, g, c);
-			AddTri(tris, b, d, h); AddTri(tris, b, h, f);
+			AddTri(tris, floors, e, f, h); AddTri(tris, floors, e, h, g);
+			AddTri(tris, floors, a, d, b); AddTri(tris, floors, a, c, d);
+			AddTri(tris, floors, a, b, f); AddTri(tris, floors, a, f, e);
+			AddTri(tris, floors, c, h, d); AddTri(tris, floors, c, g, h);
+			AddTri(tris, floors, a, e, g); AddTri(tris, floors, a, g, c);
+			AddTri(tris, floors, b, d, h); AddTri(tris, floors, b, h, f);
 		}
 
 		private PhysData Phys(uint id, byte region)
@@ -492,16 +512,16 @@ internal static class WorldLos
 				byte y = (byte)(key & 0xFF);
 				try
 				{
-					Tri[] walls = _loader.LoadWalls(region, x, y, out string note);
-					_ready[key] = new Block(walls);
-					if (walls.Length == 0)
+					Tri[] walls = _loader.LoadWalls(region, x, y, out Tri[] floorTris, out string note);
+					_ready[key] = new Block(walls, floorTris);
+					if (walls.Length == 0 && floorTris.Length == 0)
 					{
 						_log?.Invoke($"LOS: landblock {region}/{x}/{y} has no solid geometry ({note})");
 					}
 				}
 				catch (Exception ex)
 				{
-					_ready[key] = new Block(Array.Empty<Tri>());
+					_ready[key] = new Block(Array.Empty<Tri>(), Array.Empty<Tri>());
 					_log?.Invoke($"LOS: landblock {region}/{x}/{y} failed: {ex.GetType().Name}: {ex.Message}");
 				}
 				int count = Interlocked.Increment(ref _blockSeq);
@@ -517,29 +537,114 @@ internal static class WorldLos
 		}
 	}
 
-	private static bool SegmentHits(Vector3 p, Vector3 q, Tri t)
+	// Returns the hit position along the segment (0..1), or -1 when it misses.
+	private static float SegmentHitT(Vector3 p, Vector3 q, Tri t)
 	{
 		float dMinX = MathF.Min(p.X, q.X) - 0.02f, dMaxX = MathF.Max(p.X, q.X) + 0.02f;
-		if (t.MaxX < dMinX || t.MinX > dMaxX) return false;
+		if (t.MaxX < dMinX || t.MinX > dMaxX) return -1f;
 		float dMinY = MathF.Min(p.Y, q.Y) - 0.02f, dMaxY = MathF.Max(p.Y, q.Y) + 0.02f;
-		if (t.MaxY < dMinY || t.MinY > dMaxY) return false;
+		if (t.MaxY < dMinY || t.MinY > dMaxY) return -1f;
 		float dMinZ = MathF.Min(p.Z, q.Z) - 0.02f, dMaxZ = MathF.Max(p.Z, q.Z) + 0.02f;
-		if (t.MaxZ < dMinZ || t.MinZ > dMaxZ) return false;
+		if (t.MaxZ < dMinZ || t.MinZ > dMaxZ) return -1f;
 		Vector3 d = q - p;
 		Vector3 e1 = t.B - t.A;
 		Vector3 e2 = t.C - t.A;
 		Vector3 h = Vector3.Cross(d, e2);
 		float det = Vector3.Dot(e1, h);
-		if (MathF.Abs(det) < 1e-7f) return false;
+		if (MathF.Abs(det) < 1e-7f) return -1f;
 		float inv = 1f / det;
 		Vector3 s = p - t.A;
 		float u = Vector3.Dot(s, h) * inv;
-		if (u < -1e-4f || u > 1.0001f) return false;
+		if (u < -1e-4f || u > 1.0001f) return -1f;
 		Vector3 qv = Vector3.Cross(s, e1);
 		float v = Vector3.Dot(d, qv) * inv;
-		if (v < -1e-4f || u + v > 1.0001f) return false;
+		if (v < -1e-4f || u + v > 1.0001f) return -1f;
 		float dist = Vector3.Dot(e2, qv) * inv;
-		return dist > 0.001f && dist < 0.999f;
+		return (dist > 0.001f && dist < 0.999f) ? dist : -1f;
+	}
+
+	private static bool SegmentHits(Vector3 p, Vector3 q, Tri t)
+	{
+		return SegmentHitT(p, q, t) >= 0f;
+	}
+
+	// True when the segment runs clearly under a raised floor (walkway, balcony,
+	// ramp) and comes out above it again on the far side of that floor. A line
+	// that only grazes a stair or ramp surface is not counted, so shooting up
+	// stairs stays allowed.
+	private static bool SegmentCrossesFloorFromBelow(Vector3 p, Vector3 q, Tri t)
+	{
+		Vector3 n = Vector3.Cross(t.B - t.A, t.C - t.A);
+		float nLen = n.Length();
+		if (nLen < 1e-6f) return false;
+		// Only level surfaces (raised walkways, balconies) count. Ramps,
+		// stairs and tilted arch stones must not block shots: their plane
+		// cannot be extended safely to the far end of the line.
+		if (MathF.Abs(n.Z) / nLen < 0.95f) return false;
+		if (n.Z <= 0f) n = -n;
+		float dp = Vector3.Dot(p - t.A, n);
+		float dq = Vector3.Dot(q - t.A, n);
+		if (dp > 0f || dq < 0f) return false;
+		// Quick reject against the triangle box.
+		if (MathF.Min(p.X, q.X) > t.MaxX || MathF.Max(p.X, q.X) < t.MinX) return false;
+		if (MathF.Min(p.Y, q.Y) > t.MaxY || MathF.Max(p.Y, q.Y) < t.MinY) return false;
+		// Clip the segment (seen from above) against the triangle in XY.
+		float ex1 = t.B.X - t.A.X, ey1 = t.B.Y - t.A.Y;
+		float ex2 = t.C.X - t.B.X, ey2 = t.C.Y - t.B.Y;
+		float ex3 = t.A.X - t.C.X, ey3 = t.A.Y - t.C.Y;
+		float s = ex1 * (t.C.Y - t.A.Y) - ey1 * (t.C.X - t.A.X);
+		if (MathF.Abs(s) < 1e-6f) return false;
+		float u0 = 0f, u1 = 1f;
+		if (!ClipEdge(p, q, t.A.X, t.A.Y, ex1, ey1, s, ref u0, ref u1)) return false;
+		if (!ClipEdge(p, q, t.B.X, t.B.Y, ex2, ey2, s, ref u0, ref u1)) return false;
+		if (!ClipEdge(p, q, t.C.X, t.C.Y, ex3, ey3, s, ref u0, ref u1)) return false;
+		if (u0 >= u1) return false;
+		Vector3 d = q - p;
+		float cP = Vector3.Dot(p - t.A, n);
+		float cD = Vector3.Dot(d, n);
+		float depth0 = cP + cD * u0;
+		float depth1 = cP + cD * u1;
+		float depthMid = cP + cD * ((u0 + u1) * 0.5f);
+		float minDepth = MathF.Min(depth0, MathF.Min(depth1, depthMid));
+		// The line must be well below the floor surface while over its
+		// footprint (0.8u) and must end above the floor plane. On a level
+		// surface that means the line goes under the walkway edge and comes
+		// out on top of the walkway: it runs through the solid floor.
+		return minDepth < -0.8f && dq > 0f;
+	}
+
+	// Clips the 2D interval [u0,u1] to the half plane left of edge (ex,ey) from
+	// (sx,sy); s is twice the signed area of the triangle (keeps the sign).
+	private static bool ClipEdge(Vector3 p, Vector3 q, float sx, float sy, float ex, float ey, float s, ref float u0, ref float u1)
+	{
+		float ox = p.X - sx, oy = p.Y - sy;
+		float dx = q.X - p.X, dy = q.Y - p.Y;
+		float f0 = s * (ex * oy - ey * ox);
+		float f1 = s * (ex * (oy + dy) - ey * (ox + dx));
+		if (f0 < 0f && f1 < 0f) return false;
+		if (f0 >= 0f && f1 >= 0f) return true;
+		float u = f0 / (f0 - f1);
+		if (f0 >= 0f) u1 = MathF.Min(u1, u);
+		else u0 = MathF.Max(u0, u);
+		return u0 <= u1;
+	}
+
+	// Half width of the passage a line needs at a wall crossing. Real doorways
+	// and arches are about 4u wide; gaps narrower than two of these are seams
+	// between wall pieces that the game does not let a shot through.
+	private const float PassageHalfWidth = 1.1f;
+	private const float PassageMaxTDelta = 0.03f;
+
+	private static float FirstWallHitT(Block block, Vector3 p, Vector3 q)
+	{
+		float best = -1f;
+		Tri[] walls = block.Walls;
+		for (int i = 0; i < walls.Length; i++)
+		{
+			float hit = SegmentHitT(p, q, walls[i]);
+			if (hit >= 0f && (best < 0f || hit < best)) best = hit;
+		}
+		return best;
 	}
 
 	private static bool BlockHasWallBetween(Block block, Vector3 p, Vector3 q)
@@ -548,6 +653,35 @@ internal static class WorldLos
 		for (int i = 0; i < walls.Length; i++)
 		{
 			if (SegmentHits(p, q, walls[i])) return true;
+		}
+		// The straight line is clear, but it may squeeze through a slit between
+		// two wall pieces. Probe the line parallel to itself on both sides: if
+		// walls close in at the same spot, the gap is too narrow to see through.
+		float dx = q.X - p.X;
+		float dy = q.Y - p.Y;
+		float len2d = MathF.Sqrt(dx * dx + dy * dy);
+		if (len2d > 0.001f && walls.Length > 0)
+		{
+			float px = -dy / len2d * PassageHalfWidth;
+			float py = dx / len2d * PassageHalfWidth;
+			Vector3 pl = new Vector3(p.X + px, p.Y + py, p.Z);
+			Vector3 ql = new Vector3(q.X + px, q.Y + py, q.Z);
+			Vector3 pr = new Vector3(p.X - px, p.Y - py, p.Z);
+			Vector3 qr = new Vector3(q.X - px, q.Y - py, q.Z);
+			float tl = FirstWallHitT(block, pl, ql);
+			if (tl >= 0.02f && tl <= 0.98f)
+			{
+				float tr = FirstWallHitT(block, pr, qr);
+				if (tr >= 0.02f && tr <= 0.98f && MathF.Abs(tl - tr) <= PassageMaxTDelta)
+				{
+					return true;
+				}
+			}
+		}
+		Tri[] floors = block.Floors;
+		for (int i = 0; i < floors.Length; i++)
+		{
+			if (SegmentCrossesFloorFromBelow(p, q, floors[i])) return true;
 		}
 		return false;
 	}
@@ -623,7 +757,7 @@ internal static class WorldLos
 		foreach (KeyValuePair<uint, Block> kv in _ready)
 		{
 			Block b = kv.Value;
-			if (b == null || b.Walls.Length == 0) continue;
+			if (b == null || (b.Walls.Length == 0 && b.Floors.Length == 0)) continue;
 			if (!SegmentTouchesBox(p, q, b)) continue;
 			covered = true;
 			if (BlockHasWallBetween(b, p, q)) return LineResult.Blocked;

@@ -1263,7 +1263,8 @@ public class HudImGui
 		{
 			double? distance = _plugin.GetDistanceToTarget();
 			string text = distance.HasValue ? $"{distance.Value:F1}u" : "--";
-			ImGuiNET.ImGui.Text($"Target: {selectedObject.Name ?? "Unknown"} ({text})");
+			string held = _plugin.SelectedTargetBlocked ? " — blocked, not attacking" : "";
+			ImGuiNET.ImGui.Text($"Target: {selectedObject.Name ?? "Unknown"} ({text}){held}");
 		}
 		else
 		{
@@ -3586,9 +3587,25 @@ catch { }
 	// auto-target skip that target for a few seconds.
 	private ulong _pendingPressTargetId = 0UL;
 	private string _pendingPressTargetName = "";
+	// Target of the last ability press. The game's "is blocked" message can
+	// arrive after the target was lost or deselected; this tells us which mob
+	// the refused cast was aimed at.
+	private ulong _lastAttackTargetId = 0UL;
+	private DateTime _lastAttackTargetUtc = DateTime.MinValue;
+	private DateTime _lastDeselectUtc = DateTime.MinValue;
+	private bool _lastSelectedBlocked;
+	internal bool SelectedTargetBlocked => _lastSelectedBlocked;
 	private readonly Dictionary<ulong, int> _targetDropCount = new Dictionary<ulong, int>();
 	private readonly Dictionary<ulong, DateTime> _targetDropLastUtc = new Dictionary<ulong, DateTime>();
 	private readonly Dictionary<ulong, DateTime> _blockedTargetUntilUtc = new Dictionary<ulong, DateTime>();
+	// Targets the game called blocked by a wall/door. These stay skipped only
+	// while the player and the target stay where they were when the message
+	// came. As soon as either moves, the target is checked again (the map
+	// check decides, and a cast can confirm). The cap is only a safety net.
+	private readonly Dictionary<ulong, (DateTime Until, Vector3 PlayerPos, Vector3 TargetPos)> _alertHoldBlocked = new Dictionary<ulong, (DateTime, Vector3, Vector3)>();
+	private const double AlertHoldSeconds = 12.0;
+	private const float AlertHoldMoveDistance = 2.0f;
+	private const float AlertHoldTargetMove = 3.0f;
 	private DateTime _lastBlockedTargetLogUtc = DateTime.MinValue;
 	private const int TargetBlockDropThreshold = 2;
 	private const double TargetBlockSeconds = 4.0;
@@ -5168,17 +5185,22 @@ catch { }
 		// Blocks the target plus any counted enemy standing near it (for example
 		// two monsters behind the same closed door) so auto-target does not jump
 		// from one blocked target to the other.
-	private void 			BlockTargetArea(ulong targetId, DateTime until)
+	private void 			BlockTargetArea(ulong targetId, DateTime until, Vector3? holdPos = null)
 		{
+			DateTime holdUntil = holdPos.HasValue ? DateTime.MaxValue : DateTime.MinValue;
+			IEntity blockedEntity = FindEntityById(targetId);
+			Vector3? blockedPos = blockedEntity != null ? GetEntityWorldPosition(blockedEntity) : null;
 			lock (_blockedTargetLock)
 			{
 				_blockedTargetUntilUtc[targetId] = until;
 				_targetDropCount[targetId] = 0;
+				if (holdPos.HasValue && blockedPos.HasValue)
+				{
+					_alertHoldBlocked[targetId] = (holdUntil, holdPos.Value, blockedPos.Value);
+				}
 			}
 			try
 			{
-				IEntity blockedEntity = FindEntityById(targetId);
-				Vector3? blockedPos = blockedEntity != null ? GetEntityWorldPosition(blockedEntity) : null;
 				if (!blockedPos.HasValue)
 				{
 					return;
@@ -5201,6 +5223,10 @@ catch { }
 						lock (_blockedTargetLock)
 						{
 							_blockedTargetUntilUtc[item.InstanceId] = until;
+							if (holdPos.HasValue && pos.HasValue)
+							{
+								_alertHoldBlocked[item.InstanceId] = (holdUntil, holdPos.Value, pos.Value);
+							}
 						}
 						extra++;
 					}
@@ -5231,6 +5257,54 @@ catch { }
 				}
 				_blockedTargetUntilUtc.Remove(instanceId);
 			}
+			if (_alertHoldBlocked.TryGetValue(instanceId, out (DateTime Until, Vector3 PlayerPos, Vector3 TargetPos) hold))
+			{
+				// A wall/door block from the game stays in force until the mob
+				// itself moves. Moving the player does not clear it: the mob is
+				// still behind the same wall and must never be auto-selected
+				// again while it stands there.
+				if (IsTargetAtHeldPosition(instanceId, hold.TargetPos, AlertHoldTargetMove))
+				{
+					return true;
+				}
+				_alertHoldBlocked.Remove(instanceId);
+			}
+			return false;
+		}
+	}
+
+	// True while the mob is still at (or near) the place where the game last
+	// said it could not be hit. If the mob is not in the entity list at all its
+	// movement cannot be checked, so the block stays.
+	private bool IsTargetAtHeldPosition(ulong instanceId, Vector3 worldPos, float maxDistance)
+	{
+		try
+		{
+			IEntity entity = FindEntityById(instanceId);
+			Vector3? pos = entity != null ? GetEntityWorldPosition(entity) : null;
+			if (pos.HasValue)
+			{
+				return Distance(pos.Value, worldPos) <= maxDistance;
+			}
+		}
+		catch
+		{
+		}
+		return true;
+	}
+
+	private bool IsPlayerNear(Vector3 worldPos, float maxDistance)
+	{
+		try
+		{
+			Vector3? selfPos = GetEntityWorldPosition(_currentEntity);
+			if (selfPos.HasValue)
+			{
+				return Distance(selfPos.Value, worldPos) <= maxDistance;
+			}
+		}
+		catch
+		{
 		}
 		return false;
 	}
@@ -5280,14 +5354,35 @@ catch { }
 			{
 				return;
 			}
+			// Range messages clear as soon as you walk closer; only wall/door
+			// messages hold the target in place until the player moves.
+			bool losBlocked = lower.Contains("blocked") || lower.Contains("door") || lower.Contains("wall")
+				|| lower.Contains("line of sight") || lower.Contains("can't see") || lower.Contains("cannot see");
 			Log($"ALERT: {title} | {desc}");
 			ulong targetId = _gameDataProvider?.GetSelectedObjectId() ?? 0UL;
+			if (targetId == 0UL && _lastAttackTargetId != 0UL && (DateTime.UtcNow - _lastAttackTargetUtc).TotalSeconds <= 5.0)
+			{
+				// The selection is gone by the time the refusal pops up (the
+				// player deselected or the game cleared it). Use the mob the
+				// refused cast was actually aimed at.
+				targetId = _lastAttackTargetId;
+			}
 			if (targetId == 0UL)
 			{
 				return;
 			}
-			BlockTargetArea(targetId, DateTime.UtcNow.AddSeconds(AlertBlockSeconds));
-			Log($"TARGET BLOCKED [{_selectedObject?.Name ?? "?"}] id={targetId} by game message — skipping it for {AlertBlockSeconds:F0}s");
+			Vector3? holdPos = null;
+			if (losBlocked)
+			{
+				Vector3? selfPos = GetEntityWorldPosition(_currentEntity);
+				if (selfPos.HasValue)
+				{
+					holdPos = selfPos;
+				}
+			}
+			BlockTargetArea(targetId, losBlocked ? DateTime.MinValue : DateTime.UtcNow.AddSeconds(AlertBlockSeconds), holdPos);
+			string alertTargetName = _selectedObject?.Name ?? FindEntityById(targetId)?.Name ?? "?";
+			Log($"TARGET BLOCKED [{alertTargetName}] id={targetId} by game message — {(losBlocked ? "skipping until it moves" : $"skipping it for {AlertBlockSeconds:F0}s")}");
 		}
 		catch
 		{
@@ -5900,6 +5995,11 @@ catch { }
 			catch
 			{
 			}
+		}
+		if (selectedId.HasValue && selectedId.Value != 0UL)
+		{
+			_lastAttackTargetId = selectedId.Value;
+			_lastAttackTargetUtc = DateTime.UtcNow;
 		}
 		if (EnsureInvokeSlot(ability))
 		{
@@ -7171,12 +7271,31 @@ catch { }
 			// auto-targeting being switched on. The dump has its own throttle.
 			DumpEntityProperties(_currentEntity, _entities);
 			DumpNearbyDoors(_currentEntity, _entities);
-			if (Rotation.Count > 0 && IsTargetBlocked(_gameDataProvider?.GetSelectedObjectId() ?? 0UL))
+			ulong selectedNowId = _gameDataProvider?.GetSelectedObjectId() ?? 0UL;
+			bool selectedBehindWall = IsSelectedTargetBehindWall();
+			bool selectedHeld = selectedBehindWall || IsTargetBlocked(selectedNowId);
+			_lastSelectedBlocked = selectedHeld;
+			if (Rotation.Count > 0 && selectedHeld)
 			{
 				if ((utcNow - _lastBlockedTargetLogUtc).TotalSeconds >= 2.0)
 				{
 					_lastBlockedTargetLogUtc = utcNow;
-					Log($"TARGET BLOCKED [{_selectedObject?.Name ?? "?"}] — holding rotation (cast refused by door/wall/range)");
+					Log(selectedBehindWall ? $"TARGET BLOCKED [{_selectedObject?.Name ?? "?"}] — wall or door on map check, holding rotation" : $"TARGET BLOCKED [{_selectedObject?.Name ?? "?"}] — holding rotation (cast refused by door/wall/range)");
+				}
+				// Auto-target owns the selection: clear a hostile target that
+				// sits behind a wall or door so the game does not keep it
+				// selected and the rotation is not stuck on it.
+				if (selectedNowId != 0UL && _selectedObject != null && IsCountedEnemy(_selectedObject) && (_config.AutoTargetFurthestEnemy || _config.AutoTargetClosestEnemy) && (utcNow - _lastDeselectUtc).TotalSeconds >= 1.0)
+				{
+					_lastDeselectUtc = utcNow;
+					try
+					{
+						_gameDataProvider?.SelectObject(0UL);
+						Log($"DESELECT [{_selectedObject?.Name ?? "?"}] — behind wall/door, selection cleared");
+					}
+					catch
+					{
+					}
 				}
 			}
 			else if (Rotation.Count > 0)
@@ -8892,6 +9011,51 @@ catch { }
 		}
 		_lastLosLogUtc = DateTime.UtcNow;
 		Log($"AUTOTARGET LOS: {what} blocks '{entity?.Name}' id={entity?.InstanceId ?? 0UL} self=({selfPos.X:F1},{selfPos.Y:F1},{selfPos.Z:F1}) tgt=({tgtPos.X:F1},{tgtPos.Y:F1},{tgtPos.Z:F1})");
+	}
+
+	// Wall/door check for the target the game currently has selected, without
+	// touching auto-target counters or logs. Used to stop the rotation from
+	// firing at a selected mob that stands behind a wall or door.
+	private bool IsSelectedTargetBehindWall()
+	{
+		try
+		{
+			IEntity self = _currentEntity;
+			IEntity tgt = _selectedObject;
+			if (self == null || tgt == null || tgt.InstanceId == 0UL || tgt.InstanceId == self.InstanceId)
+			{
+				return false;
+			}
+			if (!IsCountedEnemy(tgt))
+			{
+				return false;
+			}
+			Vector3? selfPos = GetEntityWorldPosition(self);
+			Vector3? tgtPos = GetEntityWorldPosition(tgt);
+			if (!selfPos.HasValue || !tgtPos.HasValue)
+			{
+				return false;
+			}
+			ILocation sl = self.Location;
+			if (sl == null)
+			{
+				return false;
+			}
+			WorldLos.Init(_gameDataProvider, Log);
+			ILocation tl = tgt.Location;
+			byte tx = tl != null ? tl.LandblockX : sl.LandblockX;
+			byte ty = tl != null ? tl.LandblockY : sl.LandblockY;
+			WorldLos.LineResult terrain = WorldLos.CheckTerrain(selfPos.Value, tgtPos.Value, sl.Region, sl.LandblockX, sl.LandblockY, tx, ty);
+			if (terrain == WorldLos.LineResult.Blocked)
+			{
+				return true;
+			}
+			return DoorBlocksLine(self, tgt, selfPos.Value, tgtPos.Value);
+		}
+		catch
+		{
+			return false;
+		}
 	}
 
 	// True when a wall, object or closed door sits between the player and the target.
