@@ -1236,6 +1236,10 @@ public class HudImGui
 			ImGuiNET.ImGui.TextColored(new System.Numerics.Vector4(1f, 0.4f, 0.4f, 1f), "PAUSED");
 			ImGuiNET.ImGui.Separator();
 		}
+		if (config.HudShowModeButtons)
+		{
+			RenderModeButtons();
+		}
 		if (config.HudShowTarget)
 		{
 			RenderTarget();
@@ -1253,6 +1257,47 @@ public class HudImGui
 			RenderBuffs();
 		}
 		ImGuiNET.ImGui.End();
+	}
+
+	private void RenderModeButtons()
+	{
+		bool nuke = _plugin.IsNukeMode;
+		RenderModeButton("Nuke Mode", nuke, true);
+		ImGuiNET.ImGui.SameLine();
+		RenderModeButton("Casual Mode", nuke, false);
+	}
+
+	private void RenderModeButton(string label, bool isNukeMode, bool isNukeButton)
+	{
+		bool active = isNukeMode == isNukeButton;
+		System.Numerics.Vector4 idle = new System.Numerics.Vector4(0.20f, 0.20f, 0.24f, 1f);
+		System.Numerics.Vector4 glow = isNukeButton ? new System.Numerics.Vector4(0.80f, 0.26f, 0.16f, 1f) : new System.Numerics.Vector4(0.16f, 0.45f, 0.80f, 1f);
+		System.Numerics.Vector4 hover = isNukeButton ? new System.Numerics.Vector4(0.90f, 0.36f, 0.26f, 1f) : new System.Numerics.Vector4(0.26f, 0.55f, 0.90f, 1f);
+		System.Numerics.Vector4 edge = isNukeButton ? new System.Numerics.Vector4(1f, 0.55f, 0.35f, 1f) : new System.Numerics.Vector4(0.45f, 0.75f, 1f, 1f);
+		ImGuiNET.ImGui.PushStyleColor(ImGuiNET.ImGuiCol.Button, active ? glow : idle);
+		ImGuiNET.ImGui.PushStyleColor(ImGuiNET.ImGuiCol.ButtonHovered, active ? hover : new System.Numerics.Vector4(0.30f, 0.30f, 0.34f, 1f));
+		ImGuiNET.ImGui.PushStyleColor(ImGuiNET.ImGuiCol.ButtonActive, hover);
+		ImGuiNET.ImGui.PushStyleColor(ImGuiNET.ImGuiCol.Text, active ? new System.Numerics.Vector4(1f, 1f, 1f, 1f) : new System.Numerics.Vector4(0.72f, 0.72f, 0.72f, 1f));
+		ImGuiNET.ImGui.Button(label);
+		bool clicked = ImGuiNET.ImGui.IsItemClicked();
+		System.Numerics.Vector2 min = ImGuiNET.ImGui.GetItemRectMin();
+		System.Numerics.Vector2 max = ImGuiNET.ImGui.GetItemRectMax();
+		ImGuiNET.ImGui.PopStyleColor(4);
+		if (active)
+		{
+			uint haloColor = ImGuiNET.ImGui.ColorConvertFloat4ToU32(new System.Numerics.Vector4(edge.X, edge.Y, edge.Z, 0.30f));
+			uint rimColor = ImGuiNET.ImGui.ColorConvertFloat4ToU32(edge);
+			ImGuiNET.ImGui.GetWindowDrawList().AddRect(min - new System.Numerics.Vector2(3f, 3f), max + new System.Numerics.Vector2(3f, 3f), haloColor, 4f, 3f);
+			ImGuiNET.ImGui.GetWindowDrawList().AddRect(min, max, rimColor, 2f, 2f);
+		}
+		else
+		{
+			ImGuiNET.ImGui.GetWindowDrawList().AddRect(min, max, ImGuiNET.ImGui.ColorConvertFloat4ToU32(new System.Numerics.Vector4(0.35f, 0.35f, 0.40f, 1f)), 2f, 1f);
+		}
+		if (clicked)
+		{
+			_plugin.SetRotationMode(isNukeButton ? "Nuke" : "Casual");
+		}
 	}
 
 	private void RenderTarget()
@@ -1291,7 +1336,7 @@ public class HudImGui
 	private void RenderCooldowns()
 	{
 		var rotationEntries = new System.Collections.Generic.List<RotationAbility>();
-		foreach (RotationAbility item in _plugin.Rotation)
+		foreach (RotationAbility item in _plugin.ActiveRotation)
 		{
 			if (item.Autocast && item.CooldownMs > 0)
 			{
@@ -1593,7 +1638,8 @@ public class ImGuiConfigWindow
 			}
 		}
 		ImGuiNET.ImGui.EndChild();
-		if (ImGuiNET.ImGui.Button("Add -> Rotation"))
+		string addLabel = _editNukeTab ? "Add -> Nuke" : "Add -> Casual";
+		if (ImGuiNET.ImGui.Button(addLabel))
 		{
 			AddSelectedAbilities();
 		}
@@ -1615,19 +1661,23 @@ public class ImGuiConfigWindow
 		{
 			ScanHotbarFromGame();
 		}
-		ImGuiNET.ImGui.SameLine();
-		if (ImGuiNET.ImGui.Button("Auto-Add Spells"))
-		{
-			AutoDiscoverSpells();
-		}
 		ImGuiNET.ImGui.EndChild();
 	}
 
 	private readonly List<HotbarAbility> _abilitySelection = new List<HotbarAbility>();
 
-	private int _rotSelectedIndex = -1;
-	private int _rotDragFrom = -1;
-	private int _rotDragTo = -1;
+	private sealed class RotationListUi
+	{
+		public int Selected = -1;
+		public int DragFrom = -1;
+		public int DragTo = -1;
+	}
+
+	private readonly RotationListUi _casualUi = new RotationListUi();
+
+	private readonly RotationListUi _nukeUi = new RotationListUi();
+
+	private bool _editNukeTab;
 
 	private void RenderRotationTab()
 	{
@@ -1723,33 +1773,55 @@ public class ImGuiConfigWindow
 				_plugin.SaveConfig();
 			}
 			ImGuiNET.ImGui.Separator();
-			ImGuiNET.ImGui.Text("Rotation Abilities");
-			ImGuiNET.ImGui.TextColored(new System.Numerics.Vector4(0.65f, 0.65f, 0.65f, 1f), "Drag a row by its name to change the order.");
-			RenderRotationTable();
-			ImGuiNET.ImGui.Separator();
-			if (ImGuiNET.ImGui.Button("Remove"))
+			ImGuiNET.ImGui.Text("Ability Lists");
+			ImGuiNET.ImGui.TextColored(new System.Numerics.Vector4(0.65f, 0.65f, 0.65f, 1f), "Casual is the current Rotation list. Nuke is a second list for burst fights. Switch the live mode with the Nuke Mode / Casual Mode buttons in the HUD.");
+			if (ImGuiNET.ImGui.BeginTabBar("##editmodes"))
 			{
-				RemoveSelectedRotation();
-			}
-			ImGuiNET.ImGui.SameLine();
-			if (ImGuiNET.ImGui.Button("Up"))
-			{
-				MoveRotation(-1);
-			}
-			ImGuiNET.ImGui.SameLine();
-			if (ImGuiNET.ImGui.Button("Down"))
-			{
-				MoveRotation(1);
-			}
-			ImGuiNET.ImGui.SameLine();
-			if (ImGuiNET.ImGui.Button("Remove All"))
-			{
-				_plugin.Rotation.Clear();
-				_rotSelectedIndex = -1;
-				_plugin.SaveRotation();
+				if (ImGuiNET.ImGui.BeginTabItem("Casual"))
+				{
+					_editNukeTab = false;
+					RenderModeList(_plugin.Rotation, _plugin.SaveRotation, "##rottableCasual", "Rotation Abilities (Casual)", _casualUi);
+					ImGuiNET.ImGui.EndTabItem();
+				}
+				if (ImGuiNET.ImGui.BeginTabItem("Nuke"))
+				{
+					_editNukeTab = true;
+					RenderModeList(_plugin.NukeRotation, _plugin.SaveNukeRotation, "##rottableNuke", "Rotation Abilities (Nuke)", _nukeUi);
+					ImGuiNET.ImGui.EndTabItem();
+				}
+				ImGuiNET.ImGui.EndTabBar();
 			}
 		}
 		ImGuiNET.ImGui.EndChild();
+	}
+
+	private void RenderModeList(List<RotationAbility> list, Action save, string tableId, string title, RotationListUi ui)
+	{
+		ImGuiNET.ImGui.Text(title);
+		ImGuiNET.ImGui.TextColored(new System.Numerics.Vector4(0.65f, 0.65f, 0.65f, 1f), "Drag a row by its name to change the order.");
+		RenderRotationTable(list, save, tableId, ui);
+		ImGuiNET.ImGui.Separator();
+		if (ImGuiNET.ImGui.Button("Remove"))
+		{
+			RemoveSelectedRotation(list, save, ui);
+		}
+		ImGuiNET.ImGui.SameLine();
+		if (ImGuiNET.ImGui.Button("Up"))
+		{
+			MoveRotation(list, save, ui, -1);
+		}
+		ImGuiNET.ImGui.SameLine();
+		if (ImGuiNET.ImGui.Button("Down"))
+		{
+			MoveRotation(list, save, ui, 1);
+		}
+		ImGuiNET.ImGui.SameLine();
+		if (ImGuiNET.ImGui.Button("Remove All"))
+		{
+			list.Clear();
+			ui.Selected = -1;
+			save();
+		}
 	}
 
 	private static bool IsTextTruncated(string text, float availableWidth)
@@ -1779,11 +1851,11 @@ public class ImGuiConfigWindow
 		}
 	}
 
-	private void RenderRotationTable()
+	private void RenderRotationTable(List<RotationAbility> list, Action save, string tableId, RotationListUi ui)
 	{
 		int removeAt = -1;
 		bool manualCd = _manualCdMode;
-		if (ImGuiNET.ImGui.BeginTable("##rottable", 9,
+		if (ImGuiNET.ImGui.BeginTable(tableId, 9,
 			ImGuiNET.ImGuiTableFlags.Borders |
 			ImGuiNET.ImGuiTableFlags.RowBg |
 			ImGuiNET.ImGuiTableFlags.ScrollY |
@@ -1801,9 +1873,9 @@ public class ImGuiConfigWindow
 			ImGuiNET.ImGui.TableSetupColumn("Champion", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 118f);
 			ImGuiNET.ImGui.TableSetupColumn("", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 26f);
 			ImGuiNET.ImGui.TableHeadersRow();
-			for (int i = 0; i < _plugin.Rotation.Count; i++)
+			for (int i = 0; i < list.Count; i++)
 			{
-				RotationAbility ability = _plugin.Rotation[i];
+				RotationAbility ability = list[i];
 				ImGuiNET.ImGui.TableNextRow();
 				ImGuiNET.ImGui.TableNextColumn();
 				ImGuiNET.ImGui.PushID(i);
@@ -1811,37 +1883,37 @@ public class ImGuiConfigWindow
 				if (ImGuiNET.ImGui.Checkbox("##auto", ref autocast))
 				{
 					ability.Autocast = autocast;
-					_plugin.SaveRotation();
+					save();
 				}
 				ImGuiNET.ImGui.TableNextColumn();
-				bool selected = (i == _rotSelectedIndex);
+				bool selected = (i == ui.Selected);
 				string abilityName = string.IsNullOrEmpty(ability.Name) ? "(unnamed)" : ability.Name;
 				System.Numerics.Vector2 cellMin = ImGuiNET.ImGui.GetCursorScreenPos();
 				float cellWidth = ImGuiNET.ImGui.GetColumnWidth();
 				if (ImGuiNET.ImGui.Selectable($"{abilityName}##sel", selected, ImGuiNET.ImGuiSelectableFlags.SpanAllColumns | ImGuiNET.ImGuiSelectableFlags.AllowOverlap))
 				{
-					_rotSelectedIndex = i;
+					ui.Selected = i;
 				}
 				System.Numerics.Vector2 selMin = ImGuiNET.ImGui.GetItemRectMin();
 				System.Numerics.Vector2 selMax = ImGuiNET.ImGui.GetItemRectMax();
-				if (_rotDragFrom < 0 && ImGuiNET.ImGui.IsItemActive() && ImGuiNET.ImGui.IsMouseDragging(ImGuiNET.ImGuiMouseButton.Left, 4f))
+				if (ui.DragFrom < 0 && ImGuiNET.ImGui.IsItemActive() && ImGuiNET.ImGui.IsMouseDragging(ImGuiNET.ImGuiMouseButton.Left, 4f))
 				{
-					_rotDragFrom = i;
-					_rotDragTo = i;
+					ui.DragFrom = i;
+					ui.DragTo = i;
 				}
 				float rowPadY = ImGuiNET.ImGui.GetStyle().CellPadding.Y;
 				float rowTop = selMin.Y - rowPadY;
 				float rowBottom = selMax.Y + rowPadY;
-				if (_rotDragFrom >= 0)
+				if (ui.DragFrom >= 0)
 				{
 					System.Numerics.Vector2 dragMouse = ImGuiNET.ImGui.GetMousePos();
 					if (dragMouse.X >= selMin.X && dragMouse.X <= selMax.X && dragMouse.Y >= rowTop && dragMouse.Y <= rowBottom)
 					{
-						_rotDragTo = i;
+						ui.DragTo = i;
 					}
-					if (_rotDragTo == i && _rotDragTo != _rotDragFrom)
+					if (ui.DragTo == i && ui.DragTo != ui.DragFrom)
 					{
-						float lineY = (_rotDragTo > _rotDragFrom) ? rowBottom : rowTop;
+						float lineY = (ui.DragTo > ui.DragFrom) ? rowBottom : rowTop;
 						ImGuiNET.ImGui.GetWindowDrawList().AddLine(
 							new System.Numerics.Vector2(selMin.X, lineY),
 							new System.Numerics.Vector2(selMax.X, lineY),
@@ -1871,7 +1943,7 @@ public class ImGuiConfigWindow
 					if (ImGuiNET.ImGui.InputDouble("##cd", ref cdSec))
 					{
 						ability.CooldownMs = (long)Math.Max(0.0, cdSec * 1000.0);
-						_plugin.SaveRotation();
+						save();
 					}
 				}
 				else
@@ -1884,7 +1956,7 @@ public class ImGuiConfigWindow
 				if (ImGuiNET.ImGui.InputInt("##near", ref near))
 				{
 					ability.MinNearbyEnemies = Math.Max(0, near);
-					_plugin.SaveRotation();
+					save();
 				}
 				ImGuiNET.ImGui.TableNextColumn();
 				int hp = ability.TargetHpThreshold;
@@ -1892,7 +1964,7 @@ public class ImGuiConfigWindow
 				if (ImGuiNET.ImGui.InputInt("##hp", ref hp))
 				{
 					ability.TargetHpThreshold = Math.Clamp(hp, 0, 100);
-					_plugin.SaveRotation();
+					save();
 				}
 				ImGuiNET.ImGui.TableNextColumn();
 				int sp = ability.MinSpThreshold;
@@ -1900,7 +1972,7 @@ public class ImGuiConfigWindow
 				if (ImGuiNET.ImGui.InputInt("##sp", ref sp))
 				{
 					ability.MinSpThreshold = Math.Clamp(sp, 0, 100);
-					_plugin.SaveRotation();
+					save();
 				}
 				ImGuiNET.ImGui.TableNextColumn();
 				string champFilter = ability.ChampionFilter;
@@ -1914,17 +1986,17 @@ public class ImGuiConfigWindow
 					if (ImGuiNET.ImGui.Selectable("Any", champFilter == "Any"))
 					{
 						ability.ChampionFilter = "Any";
-						_plugin.SaveRotation();
+						save();
 					}
 					if (ImGuiNET.ImGui.Selectable("Champions only", champFilter == "Champions only"))
 					{
 						ability.ChampionFilter = "Champions only";
-						_plugin.SaveRotation();
+						save();
 					}
 					if (ImGuiNET.ImGui.Selectable("Skip champions", champFilter == "Skip champions"))
 					{
 						ability.ChampionFilter = "Skip champions";
-						_plugin.SaveRotation();
+						save();
 					}
 					ImGuiNET.ImGui.EndCombo();
 				}
@@ -1937,35 +2009,35 @@ public class ImGuiConfigWindow
 		}
 			ImGuiNET.ImGui.EndTable();
 		}
-		if (_rotDragFrom >= 0)
+		if (ui.DragFrom >= 0)
 		{
 			ImGuiNET.ImGui.SetMouseCursor(ImGuiNET.ImGuiMouseCursor.ResizeNS);
 			if (ImGuiNET.ImGui.IsKeyPressed(ImGuiNET.ImGuiKey.Escape))
 			{
-				_rotDragFrom = -1;
-				_rotDragTo = -1;
+				ui.DragFrom = -1;
+				ui.DragTo = -1;
 			}
 			else if (ImGuiNET.ImGui.IsMouseReleased(ImGuiNET.ImGuiMouseButton.Left))
 			{
-				int dragFrom = _rotDragFrom;
-				int dragTo = _rotDragTo;
-				_rotDragFrom = -1;
-				_rotDragTo = -1;
-				if (dragTo >= 0 && dragTo != dragFrom && dragFrom < _plugin.Rotation.Count && dragTo < _plugin.Rotation.Count)
+				int dragFrom = ui.DragFrom;
+				int dragTo = ui.DragTo;
+				ui.DragFrom = -1;
+				ui.DragTo = -1;
+				if (dragTo >= 0 && dragTo != dragFrom && dragFrom < list.Count && dragTo < list.Count)
 				{
-					RotationAbility moved = _plugin.Rotation[dragFrom];
-					_plugin.Rotation.RemoveAt(dragFrom);
-					_plugin.Rotation.Insert(dragTo, moved);
-					_rotSelectedIndex = dragTo;
-					_plugin.SaveRotation();
+					RotationAbility moved = list[dragFrom];
+					list.RemoveAt(dragFrom);
+					list.Insert(dragTo, moved);
+					ui.Selected = dragTo;
+					save();
 				}
 			}
 		}
-		if (removeAt >= 0 && removeAt < _plugin.Rotation.Count)
+		if (removeAt >= 0 && removeAt < list.Count)
 		{
-			_plugin.Rotation.RemoveAt(removeAt);
-			_rotSelectedIndex = -1;
-			_plugin.SaveRotation();
+			list.RemoveAt(removeAt);
+			ui.Selected = -1;
+			save();
 		}
 	}
 
@@ -2379,6 +2451,7 @@ public class ImGuiConfigWindow
 		RenderHudCheckbox("Show Toggles", config.HudShowToggles, delegate(bool v) { config.HudShowToggles = v; });
 		RenderHudCheckbox("Show Buffs", config.HudShowBuffs, delegate(bool v) { config.HudShowBuffs = v; });
 		RenderHudCheckbox("Show Paused Indicator", config.HudShowPaused, delegate(bool v) { config.HudShowPaused = v; });
+		RenderHudCheckbox("Show Mode Buttons (Nuke / Casual)", config.HudShowModeButtons, delegate(bool v) { config.HudShowModeButtons = v; });
 	}
 
 	private void RenderHudCheckbox(string label, bool value, Action<bool> apply)
@@ -2595,6 +2668,7 @@ public class ImGuiConfigWindow
 	private void SaveAll()
 	{
 		_plugin.SaveRotation();
+		_plugin.SaveNukeRotation();
 		_plugin.SaveBuffOrder();
 		_plugin.SaveEmergency();
 		_plugin.SaveToggleBuffs();
@@ -2607,6 +2681,7 @@ public class ImGuiConfigWindow
 		config.CharacterName = _plugin.GetCharacterName();
 		_plugin.LoadConfig();
 		_plugin.LoadRotation();
+		_plugin.LoadNukeRotation();
 		_plugin.LoadBuffOrder();
 		_plugin.LoadEmergency();
 		_plugin.LoadToggleBuffs();
@@ -2675,6 +2750,8 @@ public class ImGuiConfigWindow
 						string stem = fileNameWithoutExtension.Substring(0, fileNameWithoutExtension.Length - "-rotation".Length);
 						string text = Path.Combine(path, stem + "-rotation.json");
 						_plugin.Rotation = JsonSerializer.Deserialize<List<RotationAbility>>(File.ReadAllText(text), options) ?? new List<RotationAbility>();
+						string nukeText = Path.Combine(path, stem + "-nuke.json");
+						_plugin.NukeRotation = (File.Exists(nukeText) ? JsonSerializer.Deserialize<List<RotationAbility>>(File.ReadAllText(nukeText), options) : null) ?? new List<RotationAbility>();
 						string text2 = Path.Combine(path, stem + "-bufforder.json");
 						if (File.Exists(text2))
 						{
@@ -2712,6 +2789,8 @@ public class ImGuiConfigWindow
 				}
 			string legacyDir = Path.Combine(Path.Combine(_plugin._pluginFolder, "Character profiles"), _loadProfileSelection);
 			_plugin.Rotation = JsonSerializer.Deserialize<List<RotationAbility>>(File.ReadAllText(Path.Combine(legacyDir, "rotation.json")), options) ?? new List<RotationAbility>();
+			string legacyNuke = Path.Combine(legacyDir, "nuke.json");
+			_plugin.NukeRotation = (File.Exists(legacyNuke) ? JsonSerializer.Deserialize<List<RotationAbility>>(File.ReadAllText(legacyNuke), options) : null) ?? new List<RotationAbility>();
 			_plugin.BuffOrder = JsonSerializer.Deserialize<List<RotationAbility>>(File.ReadAllText(Path.Combine(legacyDir, "bufforder.json")), options) ?? new List<RotationAbility>();
 			_plugin.Emergency = JsonSerializer.Deserialize<List<RotationAbility>>(File.ReadAllText(Path.Combine(legacyDir, "emergency.json")), options) ?? new List<RotationAbility>();
 			_plugin.ToggleBuffs = JsonSerializer.Deserialize<List<RotationAbility>>(File.ReadAllText(Path.Combine(legacyDir, "toggles.json")), options) ?? new List<RotationAbility>();
@@ -2747,6 +2826,15 @@ public class ImGuiConfigWindow
 
 	private void SetAllRotationAutocast(bool value)
 	{
+		if (_editNukeTab)
+		{
+			foreach (RotationAbility item in _plugin.NukeRotation)
+			{
+				item.Autocast = value;
+			}
+			_plugin.SaveNukeRotation();
+			return;
+		}
 		foreach (RotationAbility item in _plugin.Rotation)
 		{
 			item.Autocast = value;
@@ -2767,29 +2855,29 @@ public class ImGuiConfigWindow
 		_plugin.SaveBuffOrder();
 	}
 
-	private void RemoveSelectedRotation()
+	private void RemoveSelectedRotation(List<RotationAbility> list, Action save, RotationListUi ui)
 	{
-		if (_rotSelectedIndex >= 0 && _rotSelectedIndex < _plugin.Rotation.Count)
+		if (ui.Selected >= 0 && ui.Selected < list.Count)
 		{
-			_plugin.Rotation.RemoveAt(_rotSelectedIndex);
-			if (_rotSelectedIndex >= _plugin.Rotation.Count)
+			list.RemoveAt(ui.Selected);
+			if (ui.Selected >= list.Count)
 			{
-				_rotSelectedIndex = _plugin.Rotation.Count - 1;
+				ui.Selected = list.Count - 1;
 			}
-			_plugin.SaveRotation();
+			save();
 		}
 	}
 
-	private void MoveRotation(int direction)
+	private void MoveRotation(List<RotationAbility> list, Action save, RotationListUi ui, int direction)
 	{
-		int num = _rotSelectedIndex + direction;
-		if (_rotSelectedIndex >= 0 && _rotSelectedIndex < _plugin.Rotation.Count && num >= 0 && num < _plugin.Rotation.Count)
+		int num = ui.Selected + direction;
+		if (ui.Selected >= 0 && ui.Selected < list.Count && num >= 0 && num < list.Count)
 		{
-			RotationAbility value = _plugin.Rotation[_rotSelectedIndex];
-			_plugin.Rotation[_rotSelectedIndex] = _plugin.Rotation[num];
-			_plugin.Rotation[num] = value;
-			_rotSelectedIndex = num;
-			_plugin.SaveRotation();
+			RotationAbility value = list[ui.Selected];
+			list[ui.Selected] = list[num];
+			list[num] = value;
+			ui.Selected = num;
+			save();
 		}
 	}
 
@@ -2831,6 +2919,7 @@ public class ImGuiConfigWindow
 
 	private void AddSelectedAbilities()
 	{
+		List<RotationAbility> target = _editNukeTab ? _plugin.NukeRotation : _plugin.Rotation;
 		foreach (HotbarAbility hotbar in _abilitySelection)
 		{
 			if (hotbar == null)
@@ -2839,9 +2928,16 @@ public class ImGuiConfigWindow
 			}
 			RotationAbility ability = BuildAbilityFromHotbar(hotbar);
 			_plugin.EnrichFromApi(ability);
-			_plugin.Rotation.Add(ability);
+			target.Add(ability);
 		}
-		_plugin.SaveRotation();
+		if (_editNukeTab)
+		{
+			_plugin.SaveNukeRotation();
+		}
+		else
+		{
+			_plugin.SaveRotation();
+		}
 		_abilitySelection.Clear();
 	}
 
@@ -2940,6 +3036,10 @@ public class ImGuiConfigWindow
 			{
 				FillCooldownFromScan(item, _hotbarAbilities);
 			}
+			foreach (RotationAbility item in _plugin.NukeRotation)
+			{
+				FillCooldownFromScan(item, _hotbarAbilities);
+			}
 			foreach (HotbarAbility item2 in _hotbarAbilities)
 			{
 				if (item2.ReferenceDid != 0)
@@ -2948,6 +3048,7 @@ public class ImGuiConfigWindow
 				}
 			}
 			_plugin.SaveRotation();
+			_plugin.SaveNukeRotation();
 			_plugin.SaveBuffOrder();
 			_statusMessage = $"Found {_hotbarAbilities.Count} abilities";
 		}
@@ -2967,9 +3068,10 @@ public class ImGuiConfigWindow
 					_statusMessage = "No hotbar spells found";
 					return;
 				}
+				List<RotationAbility> target = _editNukeTab ? _plugin.NukeRotation : _plugin.Rotation;
 				HashSet<uint> existingDids = new HashSet<uint>();
 				HashSet<string> existingNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-				foreach (RotationAbility ra in _plugin.Rotation)
+				foreach (RotationAbility ra in target)
 				{
 					if (ra.ReferenceDid.HasValue && ra.ReferenceDid.Value != 0) existingDids.Add(ra.ReferenceDid.Value);
 					if (!string.IsNullOrEmpty(ra.Name)) existingNames.Add(ra.Name);
@@ -2983,14 +3085,21 @@ public class ImGuiConfigWindow
 					RotationAbility ability = BuildAbilityFromHotbar(hb);
 					_plugin.EnrichFromApi(ability);
 					ability.Autocast = false;
-					_plugin.Rotation.Add(ability);
+					target.Add(ability);
 					existingDids.Add(hb.ReferenceDid);
 					if (!string.IsNullOrEmpty(hb.Name)) existingNames.Add(hb.Name);
 					added++;
 				}
 				if (added > 0)
 				{
-					_plugin.SaveRotation();
+					if (_editNukeTab)
+					{
+						_plugin.SaveNukeRotation();
+					}
+					else
+					{
+						_plugin.SaveRotation();
+					}
 					_statusMessage = $"Auto-added {added} spell(s)";
 				}
 				else
@@ -3180,6 +3289,14 @@ public class RotationConfig
 	public bool HudShowToggles { get; set; } = true;
 
 	public bool HudShowBuffs { get; set; } = true;
+
+	public bool HudShowModeButtons { get; set; } = true;
+
+	/// <summary>
+	/// Which ability list the rotation uses: "Casual" (the Rotation list) or
+	/// "Nuke" (the NukeRotation list). The HUD mode buttons switch this.
+	/// </summary>
+	public string RotationMode { get; set; } = "Casual";
 
 	public bool AutoTargetFurthestEnemy { get; set; } = false;
 
@@ -3631,6 +3748,30 @@ catch { }
 	private int _logCount;
 
 	internal List<RotationAbility> Rotation = new List<RotationAbility>();
+
+	// Second list, used when the mode is "Nuke". Both lists are saved in the
+	// character profile: <stem>-rotation.json and <stem>-nuke.json.
+	internal List<RotationAbility> NukeRotation = new List<RotationAbility>();
+
+	internal bool IsNukeMode => string.Equals(_config?.RotationMode, "Nuke", StringComparison.OrdinalIgnoreCase);
+
+	internal List<RotationAbility> ActiveRotation => IsNukeMode ? NukeRotation : Rotation;
+
+	internal void SetRotationMode(string mode)
+	{
+		if (_config == null)
+		{
+			return;
+		}
+		string next = string.Equals(mode, "Nuke", StringComparison.OrdinalIgnoreCase) ? "Nuke" : "Casual";
+		if (string.Equals(_config.RotationMode, next, StringComparison.OrdinalIgnoreCase))
+		{
+			return;
+		}
+		_config.RotationMode = next;
+		SaveConfig();
+		Log($"ROTATION MODE -> {next} ({ActiveRotation.Count} abilities)");
+	}
 
 	internal List<RotationAbility> BuffOrder = new List<RotationAbility>();
 
@@ -4503,6 +4644,7 @@ catch { }
 		_config = RotationConfig.Load(Path.Combine(folder, "RotationHelper.json"));
 		SwapToCharacterConfig();
 		LoadRotation();
+		LoadNukeRotation();
 		LoadBuffOrder();
 		LoadEmergency();
 		LoadToggleBuffs();
@@ -4532,7 +4674,7 @@ catch { }
 				uint referenceDid = slot.ReferenceDid;
 				lock (_lock)
 				{
-					foreach (RotationAbility item in Rotation)
+					foreach (RotationAbility item in Rotation.Concat(NukeRotation))
 					{
 						if (item.ReferenceDid.GetValueOrDefault() == referenceDid)
 						{
@@ -4586,7 +4728,7 @@ catch { }
 					lock (_lock)
 					{
 						_lastHotbarUsageUtc = DateTime.UtcNow;
-						foreach (RotationAbility confirmed in Rotation)
+						foreach (RotationAbility confirmed in Rotation.Concat(NukeRotation))
 						{
 							if (confirmed.InvokeBar.HasValue && confirmed.InvokeSlot.HasValue && confirmed.InvokeBar.Value == usedSlot.Bar && confirmed.InvokeSlot.Value == usedSlot.Slot)
 							{
@@ -4685,6 +4827,7 @@ catch { }
 		BuffManager?.Shutdown();
 		SaveConfig();
 		SaveRotation();
+		SaveNukeRotation();
 		SaveBuffOrder();
 		SaveToggleBuffs();
 		SaveEmergency();
@@ -4813,7 +4956,7 @@ catch { }
 				List<RotationAbility> list;
 				lock (_lock)
 				{
-					list = Rotation.ToList();
+					list = ActiveRotation.ToList();
 				}
 				if (list.Count == 0)
 				{
@@ -7644,7 +7787,7 @@ catch { }
 			bool selectedBehindWall = !manualSelected && IsSelectedTargetBehindWall();
 			bool selectedHeld = !manualSelected && (selectedBehindWall || IsTargetBlocked(selectedNowId));
 			_lastSelectedBlocked = selectedHeld;
-			if (Rotation.Count > 0 && selectedHeld)
+			if (ActiveRotation.Count > 0 && selectedHeld)
 			{
 				if ((utcNow - _lastBlockedTargetLogUtc).TotalSeconds >= 2.0)
 				{
@@ -7687,7 +7830,7 @@ catch { }
 					}
 				}
 			}
-			else if (Rotation.Count > 0)
+			else if (ActiveRotation.Count > 0)
 			{
 				bool flag4 = _config?.AutocastRotationOnTarget ?? false;
 				if (_config.MeleeRangeEnabled && _logCount++ % 10 == 0)
@@ -7699,9 +7842,9 @@ catch { }
 					}
 				}
 				List<RotationAbility> list = new List<RotationAbility>();
-				for (int l = 0; l < Rotation.Count; l++)
+				for (int l = 0; l < ActiveRotation.Count; l++)
 				{
-					RotationAbility rotationAbility5 = Rotation[l];
+					RotationAbility rotationAbility5 = ActiveRotation[l];
 					if (!rotationAbility5.Autocast || !rotationAbility5.ReferenceDid.HasValue || rotationAbility5.ReferenceDid == 0 || (utcNow - rotationAbility5.LastFired).TotalMilliseconds < 150.0)
 					{
 						continue;
@@ -8123,6 +8266,13 @@ catch { }
 						if (item.ReferenceDid == referenceDid)
 						{
 							item.CommandValue = inputAction.Value;
+						}
+					}
+					foreach (RotationAbility nukeItem in NukeRotation)
+					{
+						if (nukeItem.ReferenceDid == referenceDid)
+						{
+							nukeItem.CommandValue = inputAction.Value;
 						}
 					}
 					foreach (RotationAbility item2 in BuffOrder)
@@ -10945,6 +11095,7 @@ catch { }
 				}
 				MigrateFromLegacyIfNeeded();
 				LoadRotation();
+				LoadNukeRotation();
 				LoadBuffOrder();
 				LoadEmergency();
 				LoadToggleBuffs();
@@ -10959,6 +11110,7 @@ catch { }
 				return;
 			}
 			SaveRotation();
+			SaveNukeRotation();
 			SaveBuffOrder();
 			SaveEmergency();
 			SaveToggleBuffs();
@@ -10970,6 +11122,7 @@ catch { }
 			_profileCharId = num;
 			LoadConfig();
 			LoadRotation();
+			LoadNukeRotation();
 			LoadBuffOrder();
 			LoadEmergency();
 			LoadToggleBuffs();
@@ -11172,6 +11325,7 @@ catch { }
 		try
 		{
 			SaveRotation();
+			SaveNukeRotation();
 			SaveBuffOrder();
 			SaveEmergency();
 			SaveToggleBuffs();
@@ -11180,7 +11334,7 @@ catch { }
 			{
 				WriteIndented = true
 			};
-			string[] suffixes = new string[5] { "-rotation.json", "-bufforder.json", "-emergency.json", "-toggles.json", "-settings.json" };
+			string[] suffixes = new string[6] { "-rotation.json", "-nuke.json", "-bufforder.json", "-emergency.json", "-toggles.json", "-settings.json" };
 			bool wroteAny = false;
 			foreach (string suffix in suffixes)
 			{
@@ -11215,6 +11369,8 @@ catch { }
 				return false;
 			}
 			Rotation = JsonSerializer.Deserialize<List<RotationAbility>>(File.ReadAllText(rotationSnapshot), options) ?? new List<RotationAbility>();
+			string nukeSnapshot = GetSnapshotPath("-saved-nuke.json");
+			NukeRotation = (File.Exists(nukeSnapshot) ? JsonSerializer.Deserialize<List<RotationAbility>>(File.ReadAllText(nukeSnapshot), options) : null) ?? new List<RotationAbility>();
 			string buffSnapshot = GetSnapshotPath("-saved-bufforder.json");
 			BuffOrder = (File.Exists(buffSnapshot) ? JsonSerializer.Deserialize<List<RotationAbility>>(File.ReadAllText(buffSnapshot), options) : null) ?? new List<RotationAbility>();
 			string emergencySnapshot = GetSnapshotPath("-saved-emergency.json");
@@ -11233,6 +11389,7 @@ catch { }
 				}
 			}
 			SaveRotation();
+			SaveNukeRotation();
 			SaveBuffOrder();
 			SaveEmergency();
 			SaveToggleBuffs();
@@ -11331,6 +11488,16 @@ catch { }
 		return Path.Combine(_pluginFolder, "rotation.json");
 	}
 
+	private string GetNukeRotationPath()
+	{
+		string profileDir = GetProfileDir();
+		if (profileDir != null)
+		{
+			return Path.Combine(profileDir, GetFileStem() + "-nuke.json");
+		}
+		return Path.Combine(_pluginFolder, "rotation-nuke.json");
+	}
+
 	private string GetBuffPath()
 	{
 		string profileDir = GetProfileDir();
@@ -11391,6 +11558,7 @@ catch { }
 			}
 		}
 		LoadRotation();
+		LoadNukeRotation();
 		LoadBuffOrder();
 		LoadEmergency();
 		LoadConfig();
@@ -11533,6 +11701,55 @@ catch { }
 				Directory.CreateDirectory(directoryName);
 			}
 			string contents = JsonSerializer.Serialize(Rotation, new JsonSerializerOptions
+			{
+				WriteIndented = true
+			});
+			RotationHelperPlugin.WriteAllTextAtomic(rotationPath, contents);
+		}
+		catch
+		{
+		}
+	}
+
+	internal void LoadNukeRotation()
+	{
+		try
+		{
+			string rotationPath = GetNukeRotationPath();
+			if (File.Exists(rotationPath))
+			{
+				string json = File.ReadAllText(rotationPath);
+				NukeRotation = JsonSerializer.Deserialize<List<RotationAbility>>(json) ?? new List<RotationAbility>();
+			}
+			else
+			{
+				NukeRotation = new List<RotationAbility>();
+			}
+		}
+		catch
+		{
+			if (NukeRotation == null)
+			{
+				NukeRotation = new List<RotationAbility>();
+			}
+		}
+		if (NukeRotation == null)
+		{
+			NukeRotation = new List<RotationAbility>();
+		}
+	}
+
+	internal void SaveNukeRotation()
+	{
+		try
+		{
+			string rotationPath = GetNukeRotationPath();
+			string directoryName = Path.GetDirectoryName(rotationPath);
+			if (!string.IsNullOrEmpty(directoryName) && !Directory.Exists(directoryName))
+			{
+				Directory.CreateDirectory(directoryName);
+			}
+			string contents = JsonSerializer.Serialize(NukeRotation, new JsonSerializerOptions
 			{
 				WriteIndented = true
 			});
