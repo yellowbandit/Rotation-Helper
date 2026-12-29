@@ -1626,6 +1626,8 @@ public class ImGuiConfigWindow
 	private readonly List<HotbarAbility> _abilitySelection = new List<HotbarAbility>();
 
 	private int _rotSelectedIndex = -1;
+	private int _rotDragFrom = -1;
+	private int _rotDragTo = -1;
 
 	private void RenderRotationTab()
 	{
@@ -1685,6 +1687,12 @@ public class ImGuiConfigWindow
 				config.PreferChampionTargets = preferChamp;
 				_plugin.SaveConfig();
 			}
+			bool ips = config.ImprovedPreciseShot;
+			if (ImGuiNET.ImGui.Checkbox("Improved Precise Shot", ref ips))
+			{
+				config.ImprovedPreciseShot = ips;
+				_plugin.SaveConfig();
+			}
 			float range = config.AutoTargetMaxRange;
 			ImGuiNET.ImGui.SetNextItemWidth(120f);
 			if (ImGuiNET.ImGui.InputFloat("Max Range", ref range))
@@ -1716,6 +1724,7 @@ public class ImGuiConfigWindow
 			}
 			ImGuiNET.ImGui.Separator();
 			ImGuiNET.ImGui.Text("Rotation Abilities");
+			ImGuiNET.ImGui.TextColored(new System.Numerics.Vector4(0.65f, 0.65f, 0.65f, 1f), "Drag a row by its name to change the order.");
 			RenderRotationTable();
 			ImGuiNET.ImGui.Separator();
 			if (ImGuiNET.ImGui.Button("Remove"))
@@ -1813,6 +1822,33 @@ public class ImGuiConfigWindow
 				{
 					_rotSelectedIndex = i;
 				}
+				System.Numerics.Vector2 selMin = ImGuiNET.ImGui.GetItemRectMin();
+				System.Numerics.Vector2 selMax = ImGuiNET.ImGui.GetItemRectMax();
+				if (_rotDragFrom < 0 && ImGuiNET.ImGui.IsItemActive() && ImGuiNET.ImGui.IsMouseDragging(ImGuiNET.ImGuiMouseButton.Left, 4f))
+				{
+					_rotDragFrom = i;
+					_rotDragTo = i;
+				}
+				float rowPadY = ImGuiNET.ImGui.GetStyle().CellPadding.Y;
+				float rowTop = selMin.Y - rowPadY;
+				float rowBottom = selMax.Y + rowPadY;
+				if (_rotDragFrom >= 0)
+				{
+					System.Numerics.Vector2 dragMouse = ImGuiNET.ImGui.GetMousePos();
+					if (dragMouse.X >= selMin.X && dragMouse.X <= selMax.X && dragMouse.Y >= rowTop && dragMouse.Y <= rowBottom)
+					{
+						_rotDragTo = i;
+					}
+					if (_rotDragTo == i && _rotDragTo != _rotDragFrom)
+					{
+						float lineY = (_rotDragTo > _rotDragFrom) ? rowBottom : rowTop;
+						ImGuiNET.ImGui.GetWindowDrawList().AddLine(
+							new System.Numerics.Vector2(selMin.X, lineY),
+							new System.Numerics.Vector2(selMax.X, lineY),
+							ImGuiNET.ImGui.ColorConvertFloat4ToU32(new System.Numerics.Vector4(0.35f, 0.75f, 1f, 1f)),
+							2f);
+					}
+				}
 				if (ImGuiNET.ImGui.IsItemHovered())
 				{
 					System.Numerics.Vector2 mouse = ImGuiNET.ImGui.GetMousePos();
@@ -1900,6 +1936,30 @@ public class ImGuiConfigWindow
 			ImGuiNET.ImGui.PopID();
 		}
 			ImGuiNET.ImGui.EndTable();
+		}
+		if (_rotDragFrom >= 0)
+		{
+			ImGuiNET.ImGui.SetMouseCursor(ImGuiNET.ImGuiMouseCursor.ResizeNS);
+			if (ImGuiNET.ImGui.IsKeyPressed(ImGuiNET.ImGuiKey.Escape))
+			{
+				_rotDragFrom = -1;
+				_rotDragTo = -1;
+			}
+			else if (ImGuiNET.ImGui.IsMouseReleased(ImGuiNET.ImGuiMouseButton.Left))
+			{
+				int dragFrom = _rotDragFrom;
+				int dragTo = _rotDragTo;
+				_rotDragFrom = -1;
+				_rotDragTo = -1;
+				if (dragTo >= 0 && dragTo != dragFrom && dragFrom < _plugin.Rotation.Count && dragTo < _plugin.Rotation.Count)
+				{
+					RotationAbility moved = _plugin.Rotation[dragFrom];
+					_plugin.Rotation.RemoveAt(dragFrom);
+					_plugin.Rotation.Insert(dragTo, moved);
+					_rotSelectedIndex = dragTo;
+					_plugin.SaveRotation();
+				}
+			}
 		}
 		if (removeAt >= 0 && removeAt < _plugin.Rotation.Count)
 		{
@@ -2117,31 +2177,37 @@ public class ImGuiConfigWindow
 						ability.DurationSeconds = Math.Clamp(secs, 0, 59);
 						_plugin.SaveBuffOrder();
 					}
-					bool requires = ability.RequiresTarget;
-					if (ImGuiNET.ImGui.Checkbox("Needs target before casting", ref requires))
+					string buffScope = ability.BuffScope ?? "Self";
+					string scopeLabel = ((buffScope == "Party") ? "Party only" : ((buffScope == "Both") ? "Self + Party" : "Self only"));
+					ImGuiNET.ImGui.SetNextItemWidth(160f);
+					if (ImGuiNET.ImGui.BeginCombo("Scope", scopeLabel))
 					{
-						ability.RequiresTarget = requires;
-						if (!requires)
+						if (ImGuiNET.ImGui.Selectable("Self only", buffScope == "Self"))
 						{
-							ability.TargetType = "Myself";
+							ability.BuffScope = "Self";
+							_plugin.SaveBuffOrder();
 						}
-						_plugin.SaveBuffOrder();
-					}
-					if (ability.RequiresTarget)
-					{
-						string targetType = ability.TargetType ?? "Myself";
-						ImGuiNET.ImGui.SetNextItemWidth(160f);
-						if (ImGuiNET.ImGui.BeginCombo("Target", targetType))
+						if (ImGuiNET.ImGui.Selectable("Party only (other members)", buffScope == "Party"))
 						{
-							foreach (string option in new string[3] { "Myself", "A Party Member", "Both" })
-							{
-								if (ImGuiNET.ImGui.Selectable(option, option == targetType))
-								{
-									ability.TargetType = option;
-									_plugin.SaveBuffOrder();
-								}
-							}
-							ImGuiNET.ImGui.EndCombo();
+							ability.BuffScope = "Party";
+							ability.RequiresTarget = true;
+							_plugin.SaveBuffOrder();
+						}
+						if (ImGuiNET.ImGui.Selectable("Self + Party", buffScope == "Both"))
+						{
+							ability.BuffScope = "Both";
+							ability.RequiresTarget = true;
+							_plugin.SaveBuffOrder();
+						}
+						ImGuiNET.ImGui.EndCombo();
+					}
+					if (buffScope == "Self")
+					{
+						bool requires = ability.RequiresTarget;
+						if (ImGuiNET.ImGui.Checkbox("Needs target before casting", ref requires))
+						{
+							ability.RequiresTarget = requires;
+							_plugin.SaveBuffOrder();
 						}
 					}
 					bool active = ability.Autocast;
@@ -3030,6 +3096,9 @@ public class RotationAbility
 
 	public string TargetType { get; set; } = "Myself";
 
+	// Buff scope: "Self", "Party" (other party members only) or "Both".
+	public string BuffScope { get; set; } = "Self";
+
 	public int MinNearbyEnemies { get; set; } = 0;
 
 	public int TargetHpThreshold { get; set; } = 0;
@@ -3122,6 +3191,13 @@ public class RotationConfig
 	/// </summary>
 	public bool PreferChampionTargets { get; set; } = true;
 
+	/// <summary>
+	/// Improved Precise Shot mode. Auto-target picks the visible enemy that
+	/// has the most other enemies lined up between you and it, so the shot
+	/// passes through as many bodies as possible before it stops.
+	/// </summary>
+	public bool ImprovedPreciseShot { get; set; } = false;
+
 	public float AutoTargetMaxRange { get; set; } = 200f;
 
 	public float ClusterRadius { get; set; } = 10f;
@@ -3195,7 +3271,8 @@ public List<uint> EnabledZoneDids { get; set; } = new List<uint>();
 public class RotationHelperPlugin : IPlugin, IDisposable
 {
 	internal static readonly Guid PluginGuid = new Guid("B1C2D3E4-F5A6-7890-1234-56789ABCDEF0");
-	public bool WindowVisible { get; set; } = true;
+	// Start hidden. The toolbar icon opens the window when the user asks for it.
+	public bool WindowVisible { get; set; } = false;
 
 	internal bool _showConfigWindow;
 	private ImGuiConfigWindow _configWindow;
@@ -3517,6 +3594,17 @@ catch { }
 
 	private ulong? _pendingEmergencyTargetId;
 
+	// Last emergency party heal fired, and members the game just refused to
+	// heal ("blocked"). A refused heal is retried after a short pause instead
+	// of every tick, which used to spam Close Wounds with no effect.
+	private ulong _lastEmergencyHealTargetId;
+	private DateTime _lastEmergencyHealFireUtc = DateTime.MinValue;
+	private readonly Dictionary<ulong, DateTime> _partyHealBlockedUntil = new Dictionary<ulong, DateTime>();
+
+	// Member entity snapshots go stale (HP freezes). Refresh them at most
+	// twice a second so the party heal reads live HP, not an old value.
+	private readonly Dictionary<ulong, DateTime> _memberEntityRefreshUtc = new Dictionary<ulong, DateTime>();
+
 	private RotationAbility _pendingEmergencyAbility;
 
 	private ulong? _pendingTargetRevertId;
@@ -3536,6 +3624,9 @@ catch { }
 	private int _autoBuffIndex;
 
 	private DateTime _lastBuffFireTime = DateTime.MinValue;
+	// Last time the buff loop itself cast an "on-missing" buff, by buff name.
+	private readonly Dictionary<string, DateTime> _buffLoopCastUtc = new Dictionary<string, DateTime>();
+	private readonly Dictionary<string, DateTime> _buffStateLogUtc = new Dictionary<string, DateTime>();
 
 	private int _logCount;
 
@@ -3595,6 +3686,13 @@ catch { }
 	private DateTime _lastDeselectUtc = DateTime.MinValue;
 	private bool _lastSelectedBlocked;
 	internal bool SelectedTargetBlocked => _lastSelectedBlocked;
+	// Manual selection: any enemy the player selects with a click is held to
+	// the full rotation. The player can see that mob, so no target gate (map
+	// check, blocked list, alert, no-damage, action result) applies to it.
+	private ulong _manualTargetId = 0UL;
+	private ulong _lastSeenSelectionId = 0UL;
+	private ulong _pluginSelectId = 0UL;
+	private DateTime _pluginSelectUtc = DateTime.MinValue;
 	private readonly Dictionary<ulong, int> _targetDropCount = new Dictionary<ulong, int>();
 	private readonly Dictionary<ulong, DateTime> _targetDropLastUtc = new Dictionary<ulong, DateTime>();
 	private readonly Dictionary<ulong, DateTime> _blockedTargetUntilUtc = new Dictionary<ulong, DateTime>();
@@ -3610,6 +3708,29 @@ catch { }
 	private const int TargetBlockDropThreshold = 2;
 	private const double TargetBlockSeconds = 4.0;
 	private const double AlertBlockSeconds = 5.0;
+	// A target whose hit points do not drop while our casts land on it is not
+	// being hit (for example a shot into a hill crest the game blocks without
+	// a message). Skip it for a short time so auto-target moves on.
+	private const double TargetNoDamageSeconds = 6.0;
+	private const int TargetNoDamageMinLanded = 3;
+	private const double TargetNoDamageBlockSeconds = 8.0;
+	private ulong _hpWatchTargetId = 0UL;
+	private int _hpWatchHp = int.MinValue;
+	private DateTime _hpWatchSinceUtc = DateTime.MinValue;
+	private int _hpWatchLanded = 0;
+	// The client publishes its last action and that action's result on the
+	// character. 268442228 changes with every action; 268442400 is the result
+	// (3 accepted, 2 failed, 1 interrupted). This catches a shot the game
+	// refused without showing a message (same probe as DdoAssistant/
+	// PlatinumHireling CastOutcome).
+	private const uint ActionCurrentDid = 268442228u;
+	private const uint ActionResultDid = 268442400u;
+	private const double ActionOutcomeWindowSeconds = 2.5;
+	private ulong _outcomeTargetId = 0UL;
+	private string _outcomeTargetName = "";
+	private DateTime _outcomeAtUtc = DateTime.MinValue;
+	private int _outcomeSeq = -1;
+	private bool _outcomeSettled = true;
 	private DateTime _lastDoorDumpTime = DateTime.MinValue;
 	private readonly Dictionary<ulong, DateTime> _doorDumpTimes = new Dictionary<ulong, DateTime>();
 	private readonly object _blockedTargetLock = new object();
@@ -3875,6 +3996,16 @@ catch { }
 			return false;
 		}
 		if (selectedObject.InstanceId == gdp.GetCurrentCharacterId().GetValueOrDefault())
+		{
+			return false;
+		}
+		// Friendly NPCs (for example Vasiliy Ivanych) publish Combat_IsPotentialPlayerFriend = 1.
+		if (ReadPropertyBool(selectedObject.GetProperty(268448000u)) == true)
+		{
+			return false;
+		}
+		// Hidden enemies (Slavering Mist Wolf in the mist) publish Condition_Hidden = 1.
+		if (IsHiddenCondition(selectedObject))
 		{
 			return false;
 		}
@@ -4497,7 +4628,9 @@ catch { }
 				_pendingBuffTargetId = null;
 				_pendingBuffAbility = null;
 				_pendingBuffRevertId = null;
-				_lastPartyBuffTime.Clear();
+				// Keep _lastPartyBuffTime: DH raises the area change for sub-areas
+				// inside the same quest too, and wiping timers there recast party
+				// buffs early for no reason. Timers run out on their own.
 				BuffManager?.ResetZoneState();
 			}
 			return Task.CompletedTask;
@@ -5101,27 +5234,35 @@ catch { }
 				double rawAtLanding = remaining + EstimatedGameClock();
 				AnchorGameClock(rawAtLanding - landedCooldownSeconds);
 			}
-			_adaptivePressGapMs -= 100.0;
+			_adaptivePressGapMs -= 150.0;
 			if (_adaptivePressGapMs < RotationPressGapMs)
 			{
 				_adaptivePressGapMs = RotationPressGapMs;
 			}
 			Log($"PRESS LANDED {pending.Name} (cooldown now {remaining:F1}s, gap {_adaptivePressGapMs:F0}ms)");
+			NoteLandedPressOnTarget(_pendingPressTargetId, _pendingPressTargetName, utcNow);
 			_pendingPressAbility = null;
 			return;
 		}
-		if ((utcNow - _pendingPressUtc).TotalMilliseconds >= 900.0)
+		if ((utcNow - _pendingPressUtc).TotalMilliseconds >= 600.0)
 		{
 			_pressDroppedCount++;
-			RecordDroppedPressTarget(utcNow);
-			// A refused press only means "not yet" - the game was still busy.
-			// Put the ability back near the front of the queue so it gets the
-			// next attempt instead of sitting behind everything else.
-			pending.LastFired = utcNow - TimeSpan.FromMilliseconds(600.0);
-			_adaptivePressGapMs += 150.0;
-			if (_adaptivePressGapMs > 1400.0)
+			// A dropped press only means the game was busy (or the shot
+			// missed its beat). It is not proof that the game refused the
+			// target, so it must not block the target. Real refusals come from
+			// the game message, the action result, the map check and the
+			// no-damage rule.
+			// A dropped press only means the game was busy. Do not retry the same
+			// ability at once: put it at the back of the queue (the fire list is
+			// sorted oldest-first) so the other ready abilities go first.
+			pending.LastFired = utcNow;
+			// A dropped press only costs the time spent waiting for it. Keep the
+			// gap short so one lost press cannot stall the next AoE for over a
+			// second; the game ignores presses it cannot take.
+			_adaptivePressGapMs += 75.0;
+			if (_adaptivePressGapMs > 650.0)
 			{
-				_adaptivePressGapMs = 1400.0;
+				_adaptivePressGapMs = 650.0;
 			}
 			Log($"PRESS DROPPED {pending.Name} (nothing cast, gap {_adaptivePressGapMs:F0}ms)");
 			_pendingPressAbility = null;
@@ -5131,6 +5272,122 @@ catch { }
 		{
 			_lastPressStatsUtc = utcNow;
 			Log($"PRESS STATS landed={_pressLandedCount} dropped={_pressDroppedCount} gap={_adaptivePressGapMs:F0}ms");
+		}
+	}
+
+	private int? ReadSelfInt(uint did)
+	{
+		try
+		{
+			IEntity self = _currentEntity;
+			if (self == null)
+			{
+				return null;
+			}
+			long? val = ReadPropertyLong(self.GetProperty(did));
+			if (val.HasValue)
+			{
+				return (int)val.Value;
+			}
+			IPropertyCollection detailed = self.DetailedProperties;
+			return detailed?.GetInt32PropertyValue(did);
+		}
+		catch
+		{
+			return null;
+		}
+	}
+
+	// Reads the result of the action we just pressed. The game reports 2
+	// (failed) or 1 (interrupted) when the action was refused, for example a
+	// shot into a hill, even when the ability still went on cooldown and no
+	// message appeared. A failed result skips that target for a few seconds.
+	private void PollActionOutcome(DateTime utcNow)
+	{
+		try
+		{
+			if (_outcomeSettled || _outcomeAtUtc == DateTime.MinValue)
+			{
+				return;
+			}
+			if ((utcNow - _outcomeAtUtc).TotalSeconds > ActionOutcomeWindowSeconds)
+			{
+				_outcomeSettled = true;
+				return;
+			}
+			int? seq = ReadSelfInt(ActionCurrentDid);
+			if (!seq.HasValue || seq.Value == 0 || seq.Value == _outcomeSeq)
+			{
+				return;
+			}
+			int? result = ReadSelfInt(ActionResultDid);
+			if (!result.HasValue || result.Value == 0)
+			{
+				return;
+			}
+			_outcomeSettled = true;
+			_outcomeSeq = seq.Value;
+			if (result.Value == 3)
+			{
+				return;
+			}
+			if (result.Value != 1 && result.Value != 2)
+			{
+				return;
+			}
+			ulong tid = _outcomeTargetId;
+			if (tid == 0UL || IsTargetBlocked(tid))
+			{
+				return;
+			}
+			Log($"CAST FAILED [{_outcomeTargetName}] id={tid} result={result.Value} — game refused the action, skipping target for {TargetBlockSeconds:F0}s");
+			BlockTargetArea(tid, utcNow.AddSeconds(TargetBlockSeconds));
+		}
+		catch
+		{
+		}
+	}
+
+	// Watches the target's hit points across landed casts. If several casts
+	// land and the hit points never drop, the target is not really being hit.
+	private void NoteLandedPressOnTarget(ulong targetId, string name, DateTime utcNow)
+	{
+		try
+		{
+			if (targetId == 0UL)
+			{
+				return;
+			}
+			IEntity entity = FindEntityById(targetId);
+			if (entity == null || !entity.HitPoints_Current.HasValue)
+			{
+				return;
+			}
+			int hp = entity.HitPoints_Current.Value;
+			if (hp <= 0)
+			{
+				return;
+			}
+			if (targetId != _hpWatchTargetId || hp != _hpWatchHp)
+			{
+				_hpWatchTargetId = targetId;
+				_hpWatchHp = hp;
+				_hpWatchSinceUtc = utcNow;
+				_hpWatchLanded = 1;
+				return;
+			}
+			_hpWatchLanded++;
+			double secs = (utcNow - _hpWatchSinceUtc).TotalSeconds;
+			if (secs >= TargetNoDamageSeconds && _hpWatchLanded >= TargetNoDamageMinLanded)
+			{
+				Log($"TARGET BLOCKED [{name}] id={targetId} — no damage in {secs:F1}s of attacking ({_hpWatchLanded} casts landed), skipping it for {TargetNoDamageBlockSeconds:F0}s");
+				BlockTargetArea(targetId, utcNow.AddSeconds(TargetNoDamageBlockSeconds), null, 0.0);
+				_hpWatchTargetId = 0UL;
+				_hpWatchLanded = 0;
+			}
+		}
+		catch
+		{
 		}
 	}
 
@@ -5185,8 +5442,26 @@ catch { }
 		// Blocks the target plus any counted enemy standing near it (for example
 		// two monsters behind the same closed door) so auto-target does not jump
 		// from one blocked target to the other.
-	private void 			BlockTargetArea(ulong targetId, DateTime until, Vector3? holdPos = null)
+			private void PluginSelect(ulong id)
 		{
+			_pluginSelectId = id;
+			_pluginSelectUtc = DateTime.UtcNow;
+			_gameDataProvider?.SelectObject(id);
+		}
+
+		private bool BlockTargetArea(ulong targetId, DateTime until, Vector3? holdPos = null, double areaRadius = 5.0)
+		{
+			// A manually selected target is never blocked: the player chose it.
+			try
+			{
+				if (targetId != 0UL && targetId == _manualTargetId && _manualTargetId != 0UL && (_gameDataProvider?.GetSelectedObjectId() ?? 0UL) == _manualTargetId)
+				{
+					return false;
+				}
+			}
+			catch
+			{
+			}
 			DateTime holdUntil = holdPos.HasValue ? DateTime.MaxValue : DateTime.MinValue;
 			IEntity blockedEntity = FindEntityById(targetId);
 			Vector3? blockedPos = blockedEntity != null ? GetEntityWorldPosition(blockedEntity) : null;
@@ -5201,15 +5476,15 @@ catch { }
 			}
 			try
 			{
-				if (!blockedPos.HasValue)
+				if (!blockedPos.HasValue || areaRadius <= 0.0)
 				{
-					return;
+					return true;
 				}
 				int extra = 0;
 				IReadOnlyList<IEntity> list = _entities;
 				if (list == null)
 				{
-					return;
+					return true;
 				}
 				foreach (IEntity item in list)
 				{
@@ -5218,7 +5493,7 @@ catch { }
 						continue;
 					}
 					Vector3? pos = GetEntityWorldPosition(item);
-					if (pos.HasValue && Distance(blockedPos.Value, pos.Value) <= 5.0)
+					if (pos.HasValue && Distance(blockedPos.Value, pos.Value) <= areaRadius)
 					{
 						lock (_blockedTargetLock)
 						{
@@ -5236,10 +5511,11 @@ catch { }
 					Log($"TARGET BLOCKED area: {extra} nearby enemy(ies) within 5u also skipped");
 				}
 			}
-					catch
-		{
+			catch
+			{
+			}
+			return true;
 		}
-	}
 
 	private bool IsTargetBlocked(ulong instanceId)
 	{
@@ -5347,8 +5623,15 @@ catch { }
 			string lower = text.ToLowerInvariant();
 			// "not facing" is a turn problem, not a wall. It must not block the
 			// target, or auto-target skips a visible mob for the whole timer.
+			// "Soul Stone Out of Range" is a raise message, not a refused cast.
+			if (lower.Contains("soul stone"))
+			{
+				return;
+			}
+			bool failedAction = lower.Contains("failed action") || lower.Contains("attack");
+			bool rangeTerms = lower.Contains("out of range") || lower.Contains("too far");
 			bool blocked = lower.Contains("blocked") || lower.Contains("door") || lower.Contains("wall")
-				|| lower.Contains("line of sight") || lower.Contains("out of range") || lower.Contains("too far")
+				|| lower.Contains("line of sight") || (rangeTerms && failedAction)
 				|| lower.Contains("can't see") || lower.Contains("cannot see");
 			if (!blocked)
 			{
@@ -5359,6 +5642,20 @@ catch { }
 			bool losBlocked = lower.Contains("blocked") || lower.Contains("door") || lower.Contains("wall")
 				|| lower.Contains("line of sight") || lower.Contains("can't see") || lower.Contains("cannot see");
 			Log($"ALERT: {title} | {desc}");
+			if (_lastEmergencyHealTargetId != 0UL && (DateTime.UtcNow - _lastEmergencyHealFireUtc).TotalSeconds <= 1.0)
+			{
+				// The refused action was our emergency heal. Pause heals on
+				// that member for a few seconds. Without this the heal retries
+				// every tick, the game refuses every time, and HP never moves.
+				DateTime until = DateTime.UtcNow.AddSeconds(3.0);
+				DateTime prevUntil;
+				if (!_partyHealBlockedUntil.TryGetValue(_lastEmergencyHealTargetId, out prevUntil) || until > prevUntil)
+				{
+					_partyHealBlockedUntil[_lastEmergencyHealTargetId] = until;
+					Log($"EMERGENCY HEAL target id={_lastEmergencyHealTargetId} refused by game ({title}) — pausing heals on them for 3s");
+				}
+				return;
+			}
 			ulong targetId = _gameDataProvider?.GetSelectedObjectId() ?? 0UL;
 			if (targetId == 0UL && _lastAttackTargetId != 0UL && (DateTime.UtcNow - _lastAttackTargetUtc).TotalSeconds <= 5.0)
 			{
@@ -5380,9 +5677,18 @@ catch { }
 					holdPos = selfPos;
 				}
 			}
-			BlockTargetArea(targetId, losBlocked ? DateTime.MinValue : DateTime.UtcNow.AddSeconds(AlertBlockSeconds), holdPos);
+			// A line-of-sight refusal belongs to this one mob only: a pack that
+			// stands close together must not all be skipped from one message.
+			bool applied = BlockTargetArea(targetId, losBlocked ? DateTime.MinValue : DateTime.UtcNow.AddSeconds(AlertBlockSeconds), holdPos, losBlocked ? 0.0 : 5.0);
 			string alertTargetName = _selectedObject?.Name ?? FindEntityById(targetId)?.Name ?? "?";
-			Log($"TARGET BLOCKED [{alertTargetName}] id={targetId} by game message — {(losBlocked ? "skipping until it moves" : $"skipping it for {AlertBlockSeconds:F0}s")}");
+			if (applied)
+			{
+				Log($"TARGET BLOCKED [{alertTargetName}] id={targetId} by game message — {(losBlocked ? "skipping until it moves" : $"skipping it for {AlertBlockSeconds:F0}s")}");
+			}
+			else
+			{
+				Log($"BLOCK SKIPPED [{alertTargetName}] id={targetId} — manual target, full rotation");
+			}
 		}
 		catch
 		{
@@ -6808,6 +7114,7 @@ catch { }
 		{
 			DateTime utcNow = DateTime.UtcNow;
 			ResolvePendingPressLanding(utcNow);
+			PollActionOutcome(utcNow);
 			AutoLoadCharacterProfileIfChanged();
 			CheckAutoAttack();
 			if (ToggleBuffs.Count > 0)
@@ -6999,13 +7306,21 @@ catch { }
 								string key2 = PartyBuffKey(valueOrDefault, _pendingBuffTargetId.Value, _pendingBuffAbility.Name);
 								_lastPartyBuffTime[key2] = utcNow;
 							}
-							Log("BUFF FIRE [" + _pendingBuffAbility.Name + "] on " + ((_pendingBuffTargetId == num2) ? "self" : "party member"));
+							Log("BUFF FIRE [" + _pendingBuffAbility.Name + "] on " + ((_pendingBuffTargetId == num2) ? "self" : "party member") + " id=" + _pendingBuffTargetId);
+						}
+						else
+						{
+							Log("BUFF FIRE [" + _pendingBuffAbility.Name + "] failed (not ready or out of range) — timer reset, will retry");
+							if (!flag)
+							{
+								_lastPartyBuffTime.Remove(PartyBuffKey(valueOrDefault, _pendingBuffTargetId.Value, _pendingBuffAbility.Name));
+							}
 						}
 					}
 				}
 				if (_pendingBuffRevertId.HasValue)
 				{
-					_gameDataProvider?.SelectObject(_pendingBuffRevertId.Value);
+					PluginSelect(_pendingBuffRevertId.Value);
 				}
 				_pendingBuffTargetId = null;
 				_pendingBuffAbility = null;
@@ -7027,13 +7342,15 @@ catch { }
 						ulong? currentSelection = _gameDataProvider?.GetSelectedObjectId();
 						if (!currentSelection.HasValue || currentSelection.Value != emergencyTargetId)
 						{
-							_gameDataProvider?.SelectObject(emergencyTargetId);
+							PluginSelect(emergencyTargetId);
 							emergencyRevertId = currentSelection;
 						}
 					}
 					if (FireAbility(emergencyAbility, skipCooldown: true, emergencyTargetId, requireInvoke: !needsSelection))
 					{
 						emergencyAbility.LastFired = utcNow;
+						_lastEmergencyHealTargetId = emergencyTargetId;
+						_lastEmergencyHealFireUtc = utcNow;
 						Log($"EMERGENCY HEAL [{emergencyAbility.Name}] on {emergencyTargetId}" + (needsSelection ? " (via input simulation)" : " (no target swap)"));
 						if (needsSelection && emergencyRevertId.HasValue && emergencyRevertId.Value != emergencyTargetId)
 						{
@@ -7051,7 +7368,7 @@ catch { }
 					{
 						if (needsSelection && emergencyRevertId.HasValue)
 						{
-							_gameDataProvider?.SelectObject(emergencyRevertId.Value);
+							PluginSelect(emergencyRevertId.Value);
 						}
 						Log($"EMERGENCY HEAL [{emergencyAbility.Name}] not ready/refused - target left unchanged");
 						_pendingEmergencyTargetId = null;
@@ -7064,7 +7381,7 @@ catch { }
 					Log("EMERGENCY FIRE ERROR: " + ex.Message);
 					if (emergencyRevertId.HasValue)
 					{
-						try { _gameDataProvider?.SelectObject(emergencyRevertId.Value); } catch { }
+						try { PluginSelect(emergencyRevertId.Value); } catch { }
 					}
 					_pendingEmergencyTargetId = null;
 					_pendingEmergencyAbility = null;
@@ -7073,7 +7390,7 @@ catch { }
 			}
 			else if (_pendingTargetRevertId.HasValue && (utcNow - _pendingTargetRevertTime).TotalMilliseconds >= 700.0)
 			{
-				_gameDataProvider?.SelectObject(_pendingTargetRevertId.Value);
+				PluginSelect(_pendingTargetRevertId.Value);
 				Log("EMERGENCY HEAL reverted target");
 				_pendingTargetRevertId = null;
 			}
@@ -7196,14 +7513,33 @@ catch { }
 									{
 										entById = null;
 									}
+									if (entById != null)
+									{
+										DateTime lastRefresh;
+										if (!_memberEntityRefreshUtc.TryGetValue(item4.Id, out lastRefresh) || (utcNow - lastRefresh).TotalMilliseconds >= 500.0)
+										{
+											_memberEntityRefreshUtc[item4.Id] = utcNow;
+											try { entById.UpdateAsync().ConfigureAwait(false).GetAwaiter().GetResult(); }
+											catch { }
+										}
+									}
 								}
 								catch { }
 								ulong instId = item4.Id;
-								int partyHp = entById?.HitPoints_Current ?? item4.HitPoints;
-								int partyMaxHp = entById?.HitPoints_Max ?? item4.MaxHitPoints;
+								int rosterHp = item4.HitPoints;
+								int rosterMaxHp = item4.MaxHitPoints;
+								int entityHp = entById?.HitPoints_Current ?? rosterHp;
+								int entityMaxHp = entById?.HitPoints_Max ?? rosterMaxHp;
+								// The party roster HP is noisy (current above max, jumps),
+								// so trust the refreshed member entity when it has HP values.
+								double rosterPct = ((rosterMaxHp > 0) ? ((double)rosterHp / (double)rosterMaxHp) : 1.0);
+								double entityPct = ((entityMaxHp > 0) ? ((double)entityHp / (double)entityMaxHp) : 1.0);
+								bool useEntityHp = entById != null && entityMaxHp > 0 && entityHp > 0;
+								int partyHp = useEntityHp ? entityHp : rosterHp;
+								int partyMaxHp = useEntityHp ? entityMaxHp : rosterMaxHp;
 								int partyTempHp = Math.Max(0, entById?.HitPoints_Temp ?? 0);
-								ILocation partyLoc = entById?.Location ?? item4.Location;
-								Vector3? partyFallbackPos = entById?.Position;
+								Vector3? entPos = GetWorldPosition(entById?.Location, entById?.Position);
+								Vector3? rosterPos = GetWorldPosition(item4.Location, null);
 								if (partyMaxHp <= 0 || partyHp <= 0)
 								{
 									if (verbose)
@@ -7212,19 +7548,34 @@ catch { }
 								}
 								if (verbose)
 								{
-									Log($"PARTY MEMBER [{item4.Name}] {partyHp}+{partyTempHp}tmp/{partyMaxHp} id={item4.Id} entity={(entById != null ? entById.InstanceId.ToString() : "none")}");
+									Log($"PARTY MEMBER [{item4.Name}] hp={partyHp}+{partyTempHp}tmp/{partyMaxHp} (entity={entityHp}/{entityMaxHp} roster={rosterHp}/{rosterMaxHp}) id={item4.Id} entity={(entById != null ? entById.InstanceId.ToString() : "none")}");
 								}
-								if (_config.HealRange > 0.0 && myPos.HasValue && GetWorldPosition(partyLoc, partyFallbackPos) is Vector3 pPos)
+								if (_config.HealRange > 0.0 && myPos.HasValue)
 								{
-									double dx = myPos.Value.X - pPos.X;
-									double dy = myPos.Value.Y - pPos.Y;
-									double dist = Math.Sqrt(dx * dx + dy * dy);
+									double entDist = (entPos.HasValue ? Math.Sqrt(Math.Pow(myPos.Value.X - entPos.Value.X, 2.0) + Math.Pow(myPos.Value.Y - entPos.Value.Y, 2.0)) : double.MaxValue);
+									double rosterDist = (rosterPos.HasValue ? Math.Sqrt(Math.Pow(myPos.Value.X - rosterPos.Value.X, 2.0) + Math.Pow(myPos.Value.Y - rosterPos.Value.Y, 2.0)) : double.MaxValue);
+									double dist = Math.Min(entDist, rosterDist);
+									if (verbose)
+									{
+										Log($"PARTY MEMBER [{item4.Name}] dist={dist:F1}u (entity={((entDist == double.MaxValue) ? "?" : entDist.ToString("F1"))}u roster={((rosterDist == double.MaxValue) ? "?" : rosterDist.ToString("F1"))}u) range={_config.HealRange:F1}u");
+									}
 									if (dist > _config.HealRange)
 									{
 										if (verbose)
 											Log($"PARTY MEMBER [{item4.Name}] out of range: {dist:F1}u > {_config.HealRange:F1}u");
 										continue;
 									}
+								}
+								DateTime healPausedUntil;
+								if (_partyHealBlockedUntil.TryGetValue(instId, out healPausedUntil))
+								{
+									if (healPausedUntil > utcNow)
+									{
+										if (verbose)
+											Log($"PARTY MEMBER [{item4.Name}] heal paused — game refused the last heal, waiting");
+										continue;
+									}
+									_partyHealBlockedUntil.Remove(instId);
 								}
 								double num9 = (double)(partyHp + partyTempHp) / (double)partyMaxHp * 100.0;
 								double num10 = Math.Min(num9, 100.0);
@@ -7272,15 +7623,53 @@ catch { }
 			DumpEntityProperties(_currentEntity, _entities);
 			DumpNearbyDoors(_currentEntity, _entities);
 			ulong selectedNowId = _gameDataProvider?.GetSelectedObjectId() ?? 0UL;
-			bool selectedBehindWall = IsSelectedTargetBehindWall();
-			bool selectedHeld = selectedBehindWall || IsTargetBlocked(selectedNowId);
+			if (selectedNowId != _lastSeenSelectionId)
+			{
+				_lastSeenSelectionId = selectedNowId;
+				// A change of selection that the plugin did not make is a manual
+				// click by the player. Keep it and run the full rotation. Casting
+				// with a target argument can make the game select that target, so
+				// ignore a selection that echoes the last cast target.
+				bool castEcho = selectedNowId != 0UL && selectedNowId == _lastAttackTargetId && (utcNow - _lastAttackTargetUtc).TotalSeconds <= 2.0;
+				if ((utcNow - _pluginSelectUtc).TotalSeconds > 2.0 && !castEcho)
+				{
+					_manualTargetId = selectedNowId;
+					if (selectedNowId != 0UL)
+					{
+						Log($"MANUAL TARGET [{_selectedObject?.Name ?? FindEntityById(selectedNowId)?.Name ?? "?"}] id={selectedNowId} — full rotation, no target gates");
+					}
+				}
+			}
+			bool manualSelected = selectedNowId != 0UL && selectedNowId == _manualTargetId;
+			bool selectedBehindWall = !manualSelected && IsSelectedTargetBehindWall();
+			bool selectedHeld = !manualSelected && (selectedBehindWall || IsTargetBlocked(selectedNowId));
 			_lastSelectedBlocked = selectedHeld;
 			if (Rotation.Count > 0 && selectedHeld)
 			{
 				if ((utcNow - _lastBlockedTargetLogUtc).TotalSeconds >= 2.0)
 				{
 					_lastBlockedTargetLogUtc = utcNow;
-					Log(selectedBehindWall ? $"TARGET BLOCKED [{_selectedObject?.Name ?? "?"}] — wall or door on map check, holding rotation" : $"TARGET BLOCKED [{_selectedObject?.Name ?? "?"}] — holding rotation (cast refused by door/wall/range)");
+					if (selectedBehindWall)
+					{
+						string mapDetail = "";
+						try
+						{
+							Vector3? spd = _currentEntity != null ? GetEntityWorldPosition(_currentEntity) : null;
+							Vector3? tpd = _selectedObject != null ? GetEntityWorldPosition(_selectedObject) : null;
+							if (spd.HasValue && tpd.HasValue)
+							{
+								mapDetail = $" self=({spd.Value.X:F1},{spd.Value.Y:F1},{spd.Value.Z:F1}) tgt=({tpd.Value.X:F1},{tpd.Value.Y:F1},{tpd.Value.Z:F1}) rule={_lastSelectedBlockWhy}";
+							}
+						}
+						catch
+						{
+						}
+						Log($"TARGET BLOCKED [{_selectedObject?.Name ?? "?"}] — wall or door on map check, holding rotation{mapDetail}");
+					}
+					else
+					{
+						Log($"TARGET BLOCKED [{_selectedObject?.Name ?? "?"}] — holding rotation (cast refused by door/wall/range)");
+					}
 				}
 				// Auto-target owns the selection: clear a hostile target that
 				// sits behind a wall or door so the game does not keep it
@@ -7290,7 +7679,7 @@ catch { }
 					_lastDeselectUtc = utcNow;
 					try
 					{
-						_gameDataProvider?.SelectObject(0UL);
+						PluginSelect(0UL);
 						Log($"DESELECT [{_selectedObject?.Name ?? "?"}] — behind wall/door, selection cleared");
 					}
 					catch
@@ -7424,8 +7813,20 @@ catch { }
 				// the one nearest the top of the list. Otherwise the top entry
 				// wins every tick and everything below it can sit unused for
 				// seconds even though it is available.
+				// AoE priority: an ability with a "Near" box above 0 only gets
+				// this far when enough enemies are near it, so fire those first.
+				// Otherwise use the waited-longest order.
 				RotationAbility rotationAbility6 = null;
-				list.Sort((RotationAbility a, RotationAbility b) => a.LastFired.CompareTo(b.LastFired));
+				list.Sort(delegate(RotationAbility a, RotationAbility b)
+				{
+					bool aNear = a.MinNearbyEnemies > 0;
+					bool bNear = b.MinNearbyEnemies > 0;
+					if (aNear != bNear)
+					{
+						return aNear ? -1 : 1;
+					}
+					return a.LastFired.CompareTo(b.LastFired);
+				});
 				foreach (RotationAbility candidate in list)
 				{
 					if (FireAbility(candidate, skipCooldown: true))
@@ -7444,6 +7845,11 @@ catch { }
 					_pendingPressUtc = DateTime.UtcNow;
 					_pendingPressTargetId = _gameDataProvider?.GetSelectedObjectId() ?? 0UL;
 					_pendingPressTargetName = _selectedObject?.Name ?? "";
+					_outcomeTargetId = _pendingPressTargetId;
+					_outcomeTargetName = _pendingPressTargetName;
+					_outcomeAtUtc = DateTime.UtcNow;
+					_outcomeSeq = ReadSelfInt(ActionCurrentDid) ?? -1;
+					_outcomeSettled = false;
 					Log("AUTOCAST [" + rotationAbility6.KeyLabel + "] " + rotationAbility6.Name);
 				}
 			}
@@ -7526,8 +7932,11 @@ catch { }
 						{
 							continue;
 						}
-						bool flag8 = false;
-						if (rotationAbility7.BuffOnMissing)
+						string buffScope = rotationAbility7.BuffScope ?? "Self";
+						bool wantSelf = buffScope != "Party";
+						bool wantParty = buffScope != "Self";
+						bool selfMissing = false;
+						if (wantSelf)
 						{
 							bool flag9 = false;
 							if (rotationAbility7.ToggleStatePropertyDid != 0)
@@ -7543,35 +7952,64 @@ catch { }
 							{
 								flag9 = IsToggleActive(rotationAbility7.ReferenceDid.Value, rotationAbility7.Name);
 							}
-							flag8 = !flag9;
-							if (flag9 && (!rotationAbility7.RequiresTarget || (!(rotationAbility7.TargetType == "Both") && !(rotationAbility7.TargetType == "A Party Member"))))
+							// Shows what the effect check sees for this buff (every 5s).
 							{
-								continue;
-							}
-						}
-						else
-						{
-							long num19 = (long)rotationAbility7.DurationMinutes * 60000L + (long)rotationAbility7.DurationSeconds * 1000L;
-							if (num19 <= 0)
-							{
-								TryLearnBuffDuration(rotationAbility7);
-								num19 = (long)rotationAbility7.DurationMinutes * 60000L + (long)rotationAbility7.DurationSeconds * 1000L;
-							}
-							if (num19 <= 0)
-							{
-								if (rotationAbility7.LastFired != DateTime.MinValue)
+								string buffKey = rotationAbility7.Name ?? "";
+								DateTime lastStateLog;
+								if (!_buffStateLogUtc.TryGetValue(buffKey, out lastStateLog) || (utcNow - lastStateLog).TotalSeconds >= 5.0)
 								{
-									continue;
+									_buffStateLogUtc[buffKey] = utcNow;
+									Log($"BUFF STATE [{buffKey}]: {(flag9 ? "on character" : "missing")}");
+								}
+							}
+							if (rotationAbility7.BuffOnMissing)
+							{
+								if (!flag9)
+								{
+									DateTime lastBuffCast;
+									if (!_buffLoopCastUtc.TryGetValue(rotationAbility7.Name ?? "", out lastBuffCast) || (utcNow - lastBuffCast).TotalMilliseconds >= 5000.0)
+									{
+										// The effect is gone from the character: cast again right away.
+										// Only wait 5s so a cast in flight can show up as an effect first.
+										selfMissing = true;
+									}
 								}
 							}
 							else
 							{
-								double totalMilliseconds = (utcNow - rotationAbility7.LastFired).TotalMilliseconds;
-								if (totalMilliseconds < (double)num19)
+								long num19 = (long)rotationAbility7.DurationMinutes * 60000L + (long)rotationAbility7.DurationSeconds * 1000L;
+								if (num19 <= 0)
 								{
-									continue;
+									TryLearnBuffDuration(rotationAbility7);
+									num19 = (long)rotationAbility7.DurationMinutes * 60000L + (long)rotationAbility7.DurationSeconds * 1000L;
+								}
+								if (num19 <= 0)
+								{
+									if (rotationAbility7.LastFired == DateTime.MinValue)
+									{
+										selfMissing = true;
+									}
+								}
+								else if ((utcNow - rotationAbility7.LastFired).TotalMilliseconds >= (double)num19)
+								{
+									selfMissing = true;
 								}
 							}
+						}
+						if (!selfMissing)
+						{
+							if (wantParty && !IsOnCooldown(rotationAbility7) && !_pendingBuffTargetId.HasValue)
+							{
+								ulong? partyTarget = FindPartyMemberNeedingBuff(rotationAbility7, utcNow);
+								if (partyTarget.HasValue)
+								{
+									_pendingBuffTargetId = partyTarget;
+									_pendingBuffAbility = rotationAbility7;
+									_pendingBuffRevertId = null;
+									break;
+								}
+							}
+							continue;
 						}
 						if (IsOnCooldown(rotationAbility7))
 						{
@@ -7579,7 +8017,6 @@ catch { }
 						}
 						if (rotationAbility7.RequiresTarget)
 						{
-							ulong? num20 = _gameDataProvider?.GetSelectedObjectId();
 							ulong? num21 = _gameDataProvider?.GetCurrentCharacterId();
 							IEntity entity9 = _currentEntity;
 							if (entity9 == null || !entity9.HitPoints_Current.HasValue || entity9.HitPoints_Current.Value <= 0)
@@ -7587,103 +8024,12 @@ catch { }
 								Log("SKIP BUFF [" + rotationAbility7.Name + "] — self is dead");
 								continue;
 							}
-							ulong? num22 = null;
-							if (rotationAbility7.TargetType == "Myself" || (rotationAbility7.TargetType == "Both" && flag8))
+							if (num21.HasValue)
 							{
-								num22 = num21;
-							}
-							else if (rotationAbility7.TargetType == "A Party Member" || rotationAbility7.TargetType == "Both")
-							{
-								IReadOnlyList<IPartyMember> readOnlyList3 = _gameDataProvider?.GetPartyMembers();
-								uint valueOrDefault2 = rotationAbility7.ReferenceDid.GetValueOrDefault();
-								DateTime dateTime = utcNow;
-								if (readOnlyList3 != null)
-								{
-									bool flag10 = false;
-									if (rotationAbility7.TargetType == "A Party Member" && valueOrDefault2 != 0)
-									{
-										uint cachedEffectDid2 = GameCache.GetCachedEffectDid(valueOrDefault2);
-										if (BuffManager != null && (BuffManager.IsEffectActiveByDid(valueOrDefault2) || (cachedEffectDid2 != 0 && BuffManager.IsEffectActiveByDid(cachedEffectDid2))))
-										{
-											flag10 = true;
-										}
-										if (!flag10)
-										{
-											IReadOnlyDictionary<int, IActiveEffect> readOnlyDictionary2 = _gameDataProvider?.GetActiveEffects();
-											if (readOnlyDictionary2 != null)
-											{
-												foreach (KeyValuePair<int, IActiveEffect> item5 in readOnlyDictionary2)
-												{
-													if (item5.Value.EffectDid == (int)valueOrDefault2 || (cachedEffectDid2 != 0 && item5.Value.EffectDid == (int)cachedEffectDid2))
-													{
-														flag10 = true;
-														break;
-													}
-												}
-											}
-										}
-									}
-									if (flag10)
-									{
-										foreach (IPartyMember item6 in readOnlyList3)
-										{
-											if (item6.IsValid() && item6.Connected() && item6.HitPoints > 0 && item6.MaxHitPoints > 0)
-											{
-												string key3 = PartyBuffKey(valueOrDefault2, item6.Id, rotationAbility7.Name);
-												_lastPartyBuffTime[key3] = dateTime;
-											}
-										}
-									}
-									else
-									{
-										Dictionary<string, ulong> buffEntityIds = new Dictionary<string, ulong>();
-										try
-										{
-											foreach (IEntity e2 in _entities ?? new List<IEntity>())
-											{
-												if (!string.IsNullOrEmpty(e2.Name))
-													buffEntityIds[e2.Name] = e2.InstanceId;
-											}
-										}
-										catch { }
-										Vector3? myPos2 = GetWorldPosition(entity9?.Location, entity9?.Position);
-										foreach (IPartyMember item7 in readOnlyList3)
-										{
-											if (!item7.IsValid() || !item7.Connected() || item7.HitPoints <= 0 || item7.MaxHitPoints <= 0)
-											{
-												continue;
-											}
-											if (_config.HealRange > 0.0 && myPos2.HasValue && GetWorldPosition(item7.Location, null) is Vector3 pPos2)
-											{
-												double dx2 = myPos2.Value.X - pPos2.X;
-												double dy2 = myPos2.Value.Y - pPos2.Y;
-												if (Math.Sqrt(dx2 * dx2 + dy2 * dy2) > _config.HealRange)
-													continue;
-											}
-											string key4 = PartyBuffKey(valueOrDefault2, item7.Id, rotationAbility7.Name);
-											if (_lastPartyBuffTime.TryGetValue(key4, out var value2))
-											{
-												double num23 = ((rotationAbility7.BuffDurationMs > 0) ? rotationAbility7.BuffDurationMs : 300000);
-												if ((dateTime - value2).TotalMilliseconds < num23 * 0.8)
-												{
-													continue;
-												}
-											}
-											// Targetless cast: the member's id is passed straight to
-											// InvokeHotbar, the same way Healers Helper does it. No
-											// selection change and no entity/name lookup needed.
-											num22 = item7.Id;
-											break;
-										}
-									}
-								}
-							}
-							if (num22.HasValue)
-							{
-								_pendingBuffTargetId = num22;
+								_pendingBuffTargetId = num21;
 								_pendingBuffAbility = rotationAbility7;
 								_pendingBuffRevertId = null;
-								Log($"BUFF TARGET [{rotationAbility7.Name}] -> {((num22 == num21) ? "self" : "party member")} — will fire next tick (no target swap)");
+								Log($"BUFF TARGET [{rotationAbility7.Name}] -> self — will fire next tick (no target swap)");
 								break;
 							}
 							Log("SKIP BUFF [" + rotationAbility7.Name + "] — no valid target");
@@ -7693,8 +8039,9 @@ catch { }
 							_autoBuffIndex = (num18 + 1) % BuffOrder.Count;
 							rotationAbility7.LastFired = utcNow;
 							_lastBuffFireTime = utcNow;
+							_buffLoopCastUtc[rotationAbility7.Name ?? ""] = utcNow;
 							long num24 = (long)rotationAbility7.DurationMinutes * 60000L + (long)rotationAbility7.DurationSeconds * 1000L;
-							Log($"AUTOCAST [Buff] [{rotationAbility7.KeyLabel}] {rotationAbility7.Name} ({(rotationAbility7.BuffOnMissing ? "on-missing" : ("every " + ((num24 > 0) ? $"{num24 / 1000}s" : "?")))})");
+							Log($"AUTOCAST [Buff] [{rotationAbility7.KeyLabel}] {rotationAbility7.Name} ({(rotationAbility7.BuffOnMissing ? "on-missing" : ("every " + ((num24 > 0) ? $"{num24 / 1000}s" : "?")))}, {buffScope})");
 							if (!rotationAbility7.BuffOnMissing && num24 <= 0)
 							{
 								TryLearnBuffDuration(rotationAbility7);
@@ -7944,12 +8291,35 @@ catch { }
 					bool dead = current.HitPoints_Current.HasValue && current.HitPoints_Current.Value <= 0;
 					if (!dead)
 					{
-						Vector3? currentPos = current.Location?.Position;
+						Vector3? currentPos = GetEntityWorldPosition(current);
 						if (currentPos.HasValue)
 						{
 							double distance2 = Distance(selfPos, currentPos.Value);
 							if (!(maxRange > 0.0) || !(distance2 > maxRange))
 							{
+								// Improved Precise Shot: switch when another target has
+								// more enemies lined up behind it.
+								if (_config != null && _config.ImprovedPreciseShot && HasBetterIpsTarget(self, selfPos, current, maxRange))
+								{
+									if ((DateTime.UtcNow - _lastAutoTargetDiagLogTime).TotalSeconds >= 2.0)
+									{
+										_lastAutoTargetDiagLogTime = DateTime.UtcNow;
+										Log($"AUTOTARGET [{label}] switch: '{current.Name}' dist={distance2:F1} dropped, a better line-up target is usable");
+									}
+									return false;
+								}
+								// Keep the current target, unless champion preference is on
+								// and a higher priority class (reaper, champion, caster)
+								// is usable right now.
+								if (_config != null && _config.PreferChampionTargets && HasBetterPriorityTarget(self, selfPos, current, maxRange))
+								{
+									if ((DateTime.UtcNow - _lastAutoTargetDiagLogTime).TotalSeconds >= 2.0)
+									{
+										_lastAutoTargetDiagLogTime = DateTime.UtcNow;
+										Log($"AUTOTARGET [{label}] switch: '{current.Name}' dist={distance2:F1} dropped, a higher priority target is usable");
+									}
+									return false;
+								}
 								if ((DateTime.UtcNow - _lastAutoTargetDiagLogTime).TotalSeconds >= 2.0)
 								{
 									_lastAutoTargetDiagLogTime = DateTime.UtcNow;
@@ -7960,6 +8330,352 @@ catch { }
 						}
 					}
 				}
+			}
+		}
+		catch
+		{
+		}
+		return false;
+	}
+
+	// Improved Precise Shot: how far a body may be from the straight line
+	// from you to the target and still be hit by the shot on its way through.
+	private const float IpsLineHalfWidth = 1.75f;
+	// Only targets within this angle of where the character faces count.
+	private const float IpsFacingHalfAngleDegrees = 30f;
+	private DateTime _lastIpsLineLogUtc = DateTime.MinValue;
+
+	private static double? ComputeTargetHeading(Vector3 selfPos, Vector3 targetPos)
+	{
+		// Compass heading: North = 0, East = 90, South = 180, West = 270.
+		double dx = targetPos.X - selfPos.X;
+		double dy = targetPos.Y - selfPos.Y;
+		if (dx * dx + dy * dy < 0.01)
+		{
+			return null;
+		}
+		double heading = Math.Atan2(dx, dy) * (180.0 / Math.PI);
+		if (heading < 0.0)
+		{
+			heading += 360.0;
+		}
+		return heading;
+	}
+
+	// True when the character faces the target within the IPS facing arc.
+	// If the game does not report the character heading, do not block.
+	private bool IsFacingTarget(Vector3 selfPos, Vector3 targetPos)
+	{
+		try
+		{
+			double? selfHeading = _currentEntity?.Heading;
+			double? targetHeading = ComputeTargetHeading(selfPos, targetPos);
+			if (!selfHeading.HasValue || !targetHeading.HasValue)
+			{
+				return true;
+			}
+			double diff = Math.Abs(selfHeading.Value - targetHeading.Value);
+			if (diff > 180.0)
+			{
+				diff = 360.0 - diff;
+			}
+			return diff <= IpsFacingHalfAngleDegrees;
+		}
+		catch
+		{
+			return true;
+		}
+	}
+
+	// Counts bodies the shot can pass through before it stops on the target:
+	// the target itself (1) plus every other candidate close to the straight
+	// line from your chest to the target's chest, in front of it.
+	// `extra` holds hidden foes: they are not picked as targets, but Improved
+	// Precise Shot passes through them and knocks them out of stealth.
+	private static int CountIpsHits(Vector3 selfPos, Vector3 targetPos, ulong targetId, List<(IEntity Entity, Vector3 Pos, double Dist)> candidates, List<(IEntity Entity, Vector3 Pos, double Dist)> extra)
+	{
+		int hits = 1;
+		float dx = targetPos.X - selfPos.X;
+		float dy = targetPos.Y - selfPos.Y;
+		if (dx * dx + dy * dy < 0.04f)
+		{
+			return hits;
+		}
+		Vector3 lineStart = new Vector3(selfPos.X, selfPos.Y, selfPos.Z + 1.2f);
+		Vector3 lineEnd = new Vector3(targetPos.X, targetPos.Y, targetPos.Z + 1.1f);
+		hits += CountIpsLine(lineStart, lineEnd, targetId, candidates);
+		hits += CountIpsLine(lineStart, lineEnd, targetId, extra);
+		return hits;
+	}
+
+	private static int CountIpsLine(Vector3 lineStart, Vector3 lineEnd, ulong targetId, List<(IEntity Entity, Vector3 Pos, double Dist)> bodies)
+	{
+		int count = 0;
+		if (bodies == null)
+		{
+			return 0;
+		}
+		float lx = lineEnd.X - lineStart.X;
+		float ly = lineEnd.Y - lineStart.Y;
+		float lz = lineEnd.Z - lineStart.Z;
+		float len2 = lx * lx + ly * ly + lz * lz;
+		if (len2 < 0.04f)
+		{
+			return 0;
+		}
+		foreach (var o in bodies)
+		{
+			if (o.Entity == null || o.Entity.InstanceId == targetId)
+			{
+				continue;
+			}
+			float px = o.Pos.X - lineStart.X;
+			float py = o.Pos.Y - lineStart.Y;
+			float pz = o.Pos.Z + 1.0f - lineStart.Z;
+			float t = (px * lx + py * ly + pz * lz) / len2;
+			if (t <= 0.02f || t >= 0.98f)
+			{
+				continue;
+			}
+			float cx = px - lx * t;
+			float cy = py - ly * t;
+			float cz = pz - lz * t;
+			float off = MathF.Sqrt(cx * cx + cy * cy + cz * cz);
+			if (off > IpsLineHalfWidth)
+			{
+				continue;
+			}
+			count++;
+		}
+		return count;
+	}
+
+	// Hidden foes that are still loaded and not behind a wall. They count as
+	// bodies in an Improved Precise Shot line (the shot knocks them out of
+	// stealth) but are never picked as the target.
+	private List<(IEntity Entity, Vector3 Pos, double Dist)> CollectHiddenBodies(IEntity self, Vector3 selfPos)
+	{
+		List<(IEntity, Vector3, double)> list = new List<(IEntity, Vector3, double)>();
+		try
+		{
+			IReadOnlyCollection<IEntity> ents = _entities;
+			if (ents == null)
+			{
+				return list;
+			}
+			foreach (IEntity item in ents)
+			{
+				if (item == null || item.InstanceId == 0UL || item.IsDeleted || (self != null && item.InstanceId == self.InstanceId))
+				{
+					continue;
+				}
+				if (!IsHiddenCondition(item) || !IsHostileEntity(item, true))
+				{
+					continue;
+				}
+				if (item.HitPoints_Current.HasValue && item.HitPoints_Current.Value <= 0)
+				{
+					continue;
+				}
+				if (IsTargetBlocked(item.InstanceId))
+				{
+					continue;
+				}
+				Vector3? pos = GetEntityWorldPosition(item);
+				if (!pos.HasValue)
+				{
+					continue;
+				}
+				if (IsLosBlocked(item, self))
+				{
+					continue;
+				}
+				list.Add((item, pos.Value, Distance(selfPos, pos.Value)));
+			}
+		}
+		catch
+		{
+		}
+		return list;
+	}
+
+	// Picks the candidate with the most bodies in the line. Ties fall back to
+	// champion/caster preference, then to the furthest (or closest) target.
+	private void SelectBestIpsTarget(List<(IEntity Entity, Vector3 Pos, double Dist)> list, Vector3 selfPos, bool preferByType, bool closest, ref IEntity entity2, ref double num2, List<(IEntity Entity, Vector3 Pos, double Dist)> extra)
+	{
+		if (list == null || list.Count == 0)
+		{
+			return;
+		}
+		IEntity pick = null;
+		double pickDist = 0.0;
+		Vector3 pickPos = default(Vector3);
+		int pickHits = -1;
+		int facingRejected = 0;
+		double? selfHeading = null;
+		try
+		{
+			selfHeading = _currentEntity?.Heading;
+		}
+		catch
+		{
+		}
+		foreach (var c in list)
+		{
+			if (!IsFacingTarget(selfPos, c.Pos))
+			{
+				facingRejected++;
+				continue;
+			}
+			int hits = CountIpsHits(selfPos, c.Pos, c.Entity.InstanceId, list, extra);
+			bool better = pick == null || hits > pickHits || (hits == pickHits && (preferByType ? IsBetterTarget(c.Entity, c.Dist, pick, pickDist, !closest) : (closest ? c.Dist < pickDist : c.Dist > pickDist)));
+			if (better)
+			{
+				pick = c.Entity;
+				pickDist = c.Dist;
+				pickPos = c.Pos;
+				pickHits = hits;
+			}
+		}
+		if (pick != null)
+		{
+			entity2 = pick;
+			num2 = pickDist;
+			if ((DateTime.UtcNow - _lastIpsLineLogUtc).TotalSeconds >= 2.0)
+			{
+				_lastIpsLineLogUtc = DateTime.UtcNow;
+				double? tgtHeading = ComputeTargetHeading(selfPos, pickPos);
+				double diff = (selfHeading.HasValue && tgtHeading.HasValue) ? Math.Abs(selfHeading.Value - tgtHeading.Value) : -1.0;
+				if (diff > 180.0)
+				{
+					diff = 360.0 - diff;
+				}
+				Log($"IPS LINE: pick='{pick.Name}' hits={pickHits} dist={pickDist:F1} selfHeading={(selfHeading.HasValue ? selfHeading.Value.ToString("F0") : "?")} targetHeading={(tgtHeading.HasValue ? tgtHeading.Value.ToString("F0") : "?")} diff={diff:F0} facingRejected={facingRejected} candidates={list.Count} halfAngle={IpsFacingHalfAngleDegrees:F0}");
+			}
+		}
+		else if (facingRejected > 0 && (DateTime.UtcNow - _lastIpsLineLogUtc).TotalSeconds >= 2.0)
+		{
+			_lastIpsLineLogUtc = DateTime.UtcNow;
+			Log($"IPS LINE: none faced, facingRejected={facingRejected} candidates={list.Count} selfHeading={(selfHeading.HasValue ? selfHeading.Value.ToString("F0") : "?")} halfAngle={IpsFacingHalfAngleDegrees:F0}");
+		}
+	}
+
+	// True when another usable enemy has more bodies lined up behind it than
+	// the current target does.
+	private bool HasBetterIpsTarget(IEntity self, Vector3 selfPos, IEntity current, double maxRange)
+	{
+		try
+		{
+			Vector3? curPos = GetEntityWorldPosition(current);
+			if (!curPos.HasValue)
+			{
+				return false;
+			}
+			IReadOnlyCollection<IEntity> list = _entities;
+			if (list == null || list.Count == 0)
+			{
+				return false;
+			}
+			List<(IEntity Entity, Vector3 Pos, double Dist)> usable = new List<(IEntity, Vector3, double)>();
+			foreach (IEntity item in list)
+			{
+				if (item == null || item.InstanceId == 0UL || (self != null && item.InstanceId == self.InstanceId))
+				{
+					continue;
+				}
+				if (!IsCountedEnemy(item) || IsVisibilityRejected(item) || IsTargetBlocked(item.InstanceId))
+				{
+					continue;
+				}
+				if (item.HitPoints_Current.HasValue && item.HitPoints_Current.Value <= 0)
+				{
+					continue;
+				}
+				Vector3? pos = GetEntityWorldPosition(item);
+				if (!pos.HasValue)
+				{
+					continue;
+				}
+				double dist = Distance(selfPos, pos.Value);
+				if (maxRange > 0.0 && dist > maxRange)
+				{
+					continue;
+				}
+				usable.Add((item, pos.Value, dist));
+			}
+			List<(IEntity Entity, Vector3 Pos, double Dist)> hiddenBodies = CollectHiddenBodies(self, selfPos);
+			int curHits = IsFacingTarget(selfPos, curPos.Value) ? CountIpsHits(selfPos, curPos.Value, current.InstanceId, usable, hiddenBodies) : 0;
+			foreach (var c in usable)
+			{
+				if (c.Entity.InstanceId == current.InstanceId)
+				{
+					continue;
+				}
+				if (IsLosBlocked(c.Entity, self) || !IsFacingTarget(selfPos, c.Pos))
+				{
+					continue;
+				}
+				if (CountIpsHits(selfPos, c.Pos, c.Entity.InstanceId, usable, hiddenBodies) > curHits)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+		catch
+		{
+			return false;
+		}
+	}
+
+	// True when another usable enemy has a better priority tier than the
+	// current target (same rules as the scan: reaper, champion, caster, rest).
+	private bool HasBetterPriorityTarget(IEntity self, Vector3 selfPos, IEntity current, double maxRange)
+	{
+		try
+		{
+			int currentTier = TargetPriorityTier(current);
+			if (currentTier == 0)
+			{
+				return false;
+			}
+			IReadOnlyCollection<IEntity> list = _entities;
+			if (list == null || list.Count == 0)
+			{
+				return false;
+			}
+			foreach (IEntity item in list)
+			{
+				if (item == null || item.InstanceId == 0UL || item.InstanceId == current.InstanceId || (self != null && item.InstanceId == self.InstanceId))
+				{
+					continue;
+				}
+				if (TargetPriorityTier(item) >= currentTier)
+				{
+					continue;
+				}
+				if (!IsCountedEnemy(item) || IsVisibilityRejected(item) || IsTargetBlocked(item.InstanceId))
+				{
+					continue;
+				}
+				if (item.HitPoints_Current.HasValue && item.HitPoints_Current.Value <= 0)
+				{
+					continue;
+				}
+				Vector3? pos = GetEntityWorldPosition(item);
+				if (!pos.HasValue)
+				{
+					continue;
+				}
+				if (maxRange > 0.0 && Distance(selfPos, pos.Value) > maxRange)
+				{
+					continue;
+				}
+				if (IsLosBlocked(item, self))
+				{
+					continue;
+				}
+				return true;
 			}
 		}
 		catch
@@ -7982,7 +8698,9 @@ catch { }
 				}
 				return;
 			}
-			Vector3 value = entity.Location.Position.Value;
+			// Distances must use world positions: local positions are relative
+			// to each landblock and cannot be compared across landblocks.
+			Vector3 value = GetEntityWorldPosition(entity) ?? entity.Location.Position.Value;
 			double num = _config.AutoTargetMaxRange;
 			double num2 = -1.0;
 			if (KeepCurrentTarget(entity, value, num, "furthest"))
@@ -8001,6 +8719,7 @@ catch { }
 			bool preferByType = _config != null && _config.PreferChampionTargets;
 			double champNum = -1.0;
 			IEntity champEntity = null;
+			List<(IEntity Entity, Vector3 Pos, double Dist)> ipsList = (_config != null && _config.ImprovedPreciseShot) ? new List<(IEntity, Vector3, double)>() : null;
 			IReadOnlyCollection<IEntity> readOnlyCollection = _entities;
 			if (readOnlyCollection != null && readOnlyCollection.Count > 0)
 			{
@@ -8010,10 +8729,14 @@ catch { }
 					{
 						continue;
 					}
-					Vector3? vector = item.Location?.Position;
+					Vector3? vector = GetEntityWorldPosition(item);
 					if (vector.HasValue)
 					{
 						double num3 = Distance(value, vector.Value);
+						if (ipsList != null && (!(num > 0.0) || !(num3 > num)))
+						{
+							ipsList.Add((item, vector.Value, num3));
+						}
 						if ((!(num > 0.0) || !(num3 > num)) && num3 > num2)
 						{
 							num2 = num3;
@@ -8030,19 +8753,25 @@ catch { }
 			if (preferByType && champEntity != null)
 			{
 				entity2 = champEntity;
+				num2 = champNum;
+			}
+			if (ipsList != null && ipsList.Count > 0)
+			{
+				SelectBestIpsTarget(ipsList, value, preferByType, _config.AutoTargetClosestEnemy && !_config.AutoTargetFurthestEnemy, ref entity2, ref num2, CollectHiddenBodies(entity, value));
 			}
 			if (entity2 == null)
 			{
 				IEntity entity3 = _selectedObject;
 				if (entity3 != null && entity3.InstanceId != entity.InstanceId && entity3.InstanceId != 0 && IsCountedEnemy(entity3) && !IsVisibilityRejected(entity3) && !IsTargetBlocked(entity3.InstanceId) && !IsLosBlocked(entity3, entity) && (!entity3.HitPoints_Current.HasValue || entity3.HitPoints_Current.Value > 0))
 				{
-					Vector3? vector2 = entity3.Location?.Position;
+					Vector3? vector2 = GetEntityWorldPosition(entity3);
 					if (vector2.HasValue)
 					{
 						double num4 = Distance(value, vector2.Value);
 						if (num <= 0.0 || num4 <= num)
 						{
 							entity2 = entity3;
+							num2 = num4;
 						}
 					}
 				}
@@ -8051,7 +8780,7 @@ catch { }
 			{
 				ulong? curSelId = _gameDataProvider?.GetSelectedObjectId();
 				if (curSelId != entity2.InstanceId)
-					_gameDataProvider?.SelectObject(entity2.InstanceId);
+					PluginSelect(entity2.InstanceId);
 			}
 			if ((DateTime.UtcNow - _lastAutoTargetDiagLogTime).TotalSeconds >= 2.0)
 			{
@@ -8078,7 +8807,7 @@ catch { }
 				}
 				return;
 			}
-			Vector3 value = entity.Location.Position.Value;
+			Vector3 value = GetEntityWorldPosition(entity) ?? entity.Location.Position.Value;
 			double num = _config.AutoTargetMaxRange;
 			double num2 = double.MaxValue;
 			if (KeepCurrentTarget(entity, value, num, "closest"))
@@ -8097,6 +8826,7 @@ catch { }
 			bool preferByType = _config != null && _config.PreferChampionTargets;
 			double champNum = double.MaxValue;
 			IEntity champEntity = null;
+			List<(IEntity Entity, Vector3 Pos, double Dist)> ipsList = (_config != null && _config.ImprovedPreciseShot) ? new List<(IEntity, Vector3, double)>() : null;
 			IReadOnlyCollection<IEntity> readOnlyCollection = _entities;
 			if (readOnlyCollection != null && readOnlyCollection.Count > 0)
 			{
@@ -8106,10 +8836,14 @@ catch { }
 					{
 						continue;
 					}
-					Vector3? vector = item.Location?.Position;
+					Vector3? vector = GetEntityWorldPosition(item);
 					if (vector.HasValue)
 					{
 						double num3 = Distance(value, vector.Value);
+						if (ipsList != null && (!(num > 0.0) || !(num3 > num)))
+						{
+							ipsList.Add((item, vector.Value, num3));
+						}
 						if ((!(num > 0.0) || !(num3 > num)) && num3 < num2)
 						{
 							num2 = num3;
@@ -8126,19 +8860,25 @@ catch { }
 			if (preferByType && champEntity != null)
 			{
 				entity2 = champEntity;
+				num2 = champNum;
+			}
+			if (ipsList != null && ipsList.Count > 0)
+			{
+				SelectBestIpsTarget(ipsList, value, preferByType, _config.AutoTargetClosestEnemy && !_config.AutoTargetFurthestEnemy, ref entity2, ref num2, CollectHiddenBodies(entity, value));
 			}
 			if (entity2 == null)
 			{
 				IEntity entity3 = _selectedObject;
 				if (entity3 != null && entity3.InstanceId != entity.InstanceId && entity3.InstanceId != 0 && IsCountedEnemy(entity3) && !IsVisibilityRejected(entity3) && !IsTargetBlocked(entity3.InstanceId) && !IsLosBlocked(entity3, entity) && (!entity3.HitPoints_Current.HasValue || entity3.HitPoints_Current.Value > 0))
 				{
-					Vector3? vector2 = entity3.Location?.Position;
+					Vector3? vector2 = GetEntityWorldPosition(entity3);
 					if (vector2.HasValue)
 					{
 						double num4 = Distance(value, vector2.Value);
 						if (num <= 0.0 || num4 <= num)
 						{
 							entity2 = entity3;
+							num2 = num4;
 						}
 					}
 				}
@@ -8147,7 +8887,7 @@ catch { }
 			{
 				ulong? curSelId = _gameDataProvider?.GetSelectedObjectId();
 				if (curSelId != entity2.InstanceId)
-					_gameDataProvider?.SelectObject(entity2.InstanceId);
+					PluginSelect(entity2.InstanceId);
 			}
 			if ((DateTime.UtcNow - _lastAutoTargetDiagLogTime).TotalSeconds >= 2.0)
 			{
@@ -8327,9 +9067,13 @@ catch { }
 	private const uint ToggleStateDid = 0x100008B3u;
 	private const uint ToggleInTransitionDid = 0x10001162u;
 	private DateTime _lastLosLogUtc = DateTime.MinValue;
+	private DateTime _lastLosClearLogUtc = DateTime.MinValue;
 	private DateTime _lastDoorDiagUtc = DateTime.MinValue;
 	private DateTime _cachedDoorScanUtc = DateTime.MinValue;
 	private IReadOnlyList<IEntity> _cachedDoors;
+	private DateTime _cachedOpenDoorUtc = DateTime.MinValue;
+	private List<Vector3> _cachedOpenDoors;
+	private string _lastSelectedBlockWhy = "";
 
 	// Diagnostic only. Every creature carries its own "visibility to enemies"
 	// flag. Nobody has documented what actually drives it, so it is measured
@@ -8938,6 +9682,49 @@ catch { }
 		return doors;
 	}
 
+	// World positions of doors the game reports open (toggle state not 0).
+	private List<Vector3> GetOpenDoorPositions()
+	{
+		DateTime now = DateTime.UtcNow;
+		if (_cachedOpenDoors != null && (now - _cachedOpenDoorUtc).TotalSeconds < 0.5)
+		{
+			return _cachedOpenDoors;
+		}
+		List<Vector3> open = new List<Vector3>();
+		try
+		{
+			IReadOnlyList<IEntity> doors = GetDoorEntities();
+			if (doors != null)
+			{
+				foreach (IEntity door in doors)
+				{
+					try
+					{
+						byte? state = ReadByteProperty(door.GetProperty(ToggleStateDid));
+						if (!state.HasValue || state.Value == 0)
+						{
+							continue;
+						}
+						Vector3? p = GetEntityWorldPosition(door);
+						if (p.HasValue)
+						{
+							open.Add(p.Value);
+						}
+					}
+					catch
+					{
+					}
+				}
+			}
+		}
+		catch
+		{
+		}
+		_cachedOpenDoors = open;
+		_cachedOpenDoorUtc = now;
+		return open;
+	}
+
 	private bool DoorBlocksLine(IEntity self, IEntity target, Vector3 selfPos, Vector3 targetPos)
 	{
 		IReadOnlyList<IEntity> doors = GetDoorEntities();
@@ -9036,6 +9823,11 @@ catch { }
 			{
 				return false;
 			}
+			// No position yet (too far to render): nothing to test on the map.
+			if (tgtPos.Value.X == 0f && tgtPos.Value.Y == 0f && tgtPos.Value.Z == 0f)
+			{
+				return false;
+			}
 			ILocation sl = self.Location;
 			if (sl == null)
 			{
@@ -9045,12 +9837,18 @@ catch { }
 			ILocation tl = tgt.Location;
 			byte tx = tl != null ? tl.LandblockX : sl.LandblockX;
 			byte ty = tl != null ? tl.LandblockY : sl.LandblockY;
-			WorldLos.LineResult terrain = WorldLos.CheckTerrain(selfPos.Value, tgtPos.Value, sl.Region, sl.LandblockX, sl.LandblockY, tx, ty);
+			WorldLos.LineResult terrain = WorldLos.CheckTerrain(selfPos.Value, tgtPos.Value, sl.Region, sl.LandblockX, sl.LandblockY, tx, ty, GetOpenDoorPositions());
 			if (terrain == WorldLos.LineResult.Blocked)
 			{
+				_lastSelectedBlockWhy = "wall(" + WorldLos.LastRule + ")";
 				return true;
 			}
-			return DoorBlocksLine(self, tgt, selfPos.Value, tgtPos.Value);
+			if (DoorBlocksLine(self, tgt, selfPos.Value, tgtPos.Value))
+			{
+				_lastSelectedBlockWhy = "door";
+				return true;
+			}
+			return false;
 		}
 		catch
 		{
@@ -9071,6 +9869,10 @@ catch { }
 		{
 			return false;
 		}
+		if (tgtPos.Value.X == 0f && tgtPos.Value.Y == 0f && tgtPos.Value.Z == 0f)
+		{
+			return false;
+		}
 		ILocation sl = self.Location;
 		if (sl == null)
 		{
@@ -9080,16 +9882,21 @@ catch { }
 		ILocation tl = entity.Location;
 		byte tx = tl != null ? tl.LandblockX : sl.LandblockX;
 		byte ty = tl != null ? tl.LandblockY : sl.LandblockY;
-		WorldLos.LineResult terrain = WorldLos.CheckTerrain(selfPos.Value, tgtPos.Value, sl.Region, sl.LandblockX, sl.LandblockY, tx, ty);
+		WorldLos.LineResult terrain = WorldLos.CheckTerrain(selfPos.Value, tgtPos.Value, sl.Region, sl.LandblockX, sl.LandblockY, tx, ty, GetOpenDoorPositions());
 		if (terrain == WorldLos.LineResult.Blocked)
 		{
 			_atRejLosGeo++;
-			LogLosBlocked(entity, selfPos.Value, tgtPos.Value, "wall");
+			LogLosBlocked(entity, selfPos.Value, tgtPos.Value, "wall(" + WorldLos.LastRule + ")");
 			return true;
 		}
 		if (terrain == WorldLos.LineResult.Unknown)
 		{
 			_atRejLosUnknown++;
+		}
+		else if (terrain == WorldLos.LineResult.Clear && (DateTime.UtcNow - _lastLosClearLogUtc).TotalSeconds >= 2.0)
+		{
+			_lastLosClearLogUtc = DateTime.UtcNow;
+			Log($"AUTOTARGET LOS: clear '{entity?.Name}' id={entity?.InstanceId ?? 0UL} self=({selfPos.Value.X:F1},{selfPos.Value.Y:F1},{selfPos.Value.Z:F1}) tgt=({tgtPos.Value.X:F1},{tgtPos.Value.Y:F1},{tgtPos.Value.Z:F1})");
 		}
 		if (DoorBlocksLine(self, entity, selfPos.Value, tgtPos.Value))
 		{
@@ -9185,7 +9992,22 @@ catch { }
 		return true;
 	}
 
-	private bool IsHostileEntity(IEntity entity)
+	// Condition_Hidden (DID 268443707) = 1 on enemies the game keeps hidden
+	// (for example Slavering Mist Wolf in the mist; its Render_Draw is 0 then).
+	private static bool IsHiddenCondition(IEntity entity)
+	{
+		try
+		{
+			long? hidden = ReadPropertyLong(entity?.GetProperty(268443707u));
+			return hidden.HasValue && hidden.Value > 0;
+		}
+		catch
+		{
+			return false;
+		}
+	}
+
+	private bool IsHostileEntity(IEntity entity, bool includeHidden = false)
 	{
 		try
 		{
@@ -9210,6 +10032,26 @@ catch { }
 				{
 					return false;
 				}
+			}
+			// Friendly NPCs use the same Monster weenie type as enemies (Vasiliy
+			// Ivanych is 0x0001004F). The client marks who can be attacked:
+			// real enemies have Combat_IsPotentialPlayerFriend = 0 and
+			// CL_IsAPlayerAttackTarget = 1; friendlies have 1 and 0.
+			if (ReadPropertyBool(entity.GetProperty(268448000u)) == true)
+			{
+				return false;
+			}
+			// Hidden enemies (for example Slavering Mist Wolf) publish
+			// Condition_Hidden = 1. The game does not draw them, so the player
+			// cannot see them and must not attack them.
+			if (!includeHidden && IsHiddenCondition(entity))
+			{
+				return false;
+			}
+			long? playerAttackTarget = ReadPropertyLong(entity.GetProperty(268437923u));
+			if (playerAttackTarget.HasValue)
+			{
+				return playerAttackTarget.Value > 0;
 			}
 			// DH5 SDK: IProperty is not IConvertible, so Convert.ToBoolean(property) always threw.
 			if (ReadPropertyBool(entity.GetProperty(268437503u)) == true)
@@ -9590,6 +10432,125 @@ catch { }
 		{
 			return "census failed: " + ex.Message;
 		}
+	}
+
+	// Checks each party member (not self) for a buff that needs a recast.
+	// The SDK has no effect list for other players, so a per-member timer is used.
+	// Returns the member id to cast on, or null when every member is still buffed.
+	internal ulong? FindPartyMemberNeedingBuff(RotationAbility ability, DateTime utcNow)
+	{
+		try
+		{
+			IReadOnlyList<IPartyMember> members = _gameDataProvider?.GetPartyMembers();
+			if (members == null || members.Count == 0)
+			{
+				return null;
+			}
+			ulong? selfId = _gameDataProvider?.GetCurrentCharacterId();
+			uint refDid = ability.ReferenceDid.GetValueOrDefault();
+			long durMs = (long)ability.DurationMinutes * 60000L + (long)ability.DurationSeconds * 1000L;
+			if (durMs <= 0)
+			{
+				durMs = ability.BuffDurationMs;
+			}
+			if (durMs <= 0)
+			{
+				TryLearnBuffDuration(ability);
+				durMs = (long)ability.DurationMinutes * 60000L + (long)ability.DurationSeconds * 1000L;
+			}
+			if (durMs <= 0)
+			{
+				long tableMs = LookupBuffDurationFromTable(ability.Name);
+				if (tableMs > 0)
+				{
+					SetBuffDuration(ability, (float)tableMs / 1000f);
+					durMs = tableMs;
+				}
+			}
+			if (durMs <= 0)
+			{
+				durMs = 300000L;
+			}
+			if (durMs > 2000L)
+			{
+				durMs -= 1500L;
+			}
+			Vector3? myPos = GetWorldPosition(_currentEntity?.Location, _currentEntity?.Position);
+			double maxRange = (_config != null && _config.HealRange > 0.0) ? _config.HealRange : 60.0;
+			if (maxRange < 30.0)
+			{
+				maxRange = 30.0;
+			}
+			foreach (IPartyMember member in members)
+			{
+				if (member == null)
+				{
+					continue;
+				}
+				if (selfId.HasValue && member.Id == selfId.Value)
+				{
+					continue;
+				}
+				string key = PartyBuffKey(refDid, member.Id, ability.Name);
+				string logKey = "party:" + key;
+				DateTime skipLog;
+				if (!member.IsValid() || !member.Connected() || member.HitPoints <= 0 || member.MaxHitPoints <= 0)
+				{
+					if (!_buffStateLogUtc.TryGetValue("dead:" + logKey, out skipLog) || (utcNow - skipLog).TotalSeconds >= 5.0)
+					{
+						_buffStateLogUtc["dead:" + logKey] = utcNow;
+						Log($"BUFF MEMBER [{member.Name}] [{ability.Name}]: skip — member dead or offline ({member.HitPoints}/{member.MaxHitPoints})");
+					}
+					continue;
+				}
+				if (myPos.HasValue && GetWorldPosition(member.Location, null) is Vector3 memberPos)
+				{
+					double dx = myPos.Value.X - memberPos.X;
+					double dy = myPos.Value.Y - memberPos.Y;
+					double rangeDist = Math.Sqrt(dx * dx + dy * dy);
+					if (rangeDist > maxRange)
+					{
+						if (!_buffStateLogUtc.TryGetValue("range:" + logKey, out skipLog) || (utcNow - skipLog).TotalSeconds >= 5.0)
+						{
+							_buffStateLogUtc["range:" + logKey] = utcNow;
+							Log($"BUFF MEMBER [{member.Name}] [{ability.Name}]: skip — out of range ({rangeDist:F1}u > {maxRange:F1}u)");
+						}
+						continue;
+					}
+				}
+				DateTime last;
+				if (_lastPartyBuffTime.TryGetValue(key, out last))
+				{
+					double elapsedMs = (utcNow - last).TotalMilliseconds;
+					if (elapsedMs < (double)durMs)
+					{
+						continue;
+					}
+					DateTime lastLog;
+					if (!_buffStateLogUtc.TryGetValue(logKey, out lastLog) || (utcNow - lastLog).TotalSeconds >= 5.0)
+					{
+						_buffStateLogUtc[logKey] = utcNow;
+						Log($"BUFF MEMBER [{member.Name}] [{ability.Name}]: timer ran out ({elapsedMs / 1000.0:F0}s) — recast");
+					}
+				}
+				else
+				{
+					DateTime lastLog;
+					if (!_buffStateLogUtc.TryGetValue(logKey, out lastLog) || (utcNow - lastLog).TotalSeconds >= 5.0)
+					{
+						_buffStateLogUtc[logKey] = utcNow;
+						Log($"BUFF MEMBER [{member.Name}] [{ability.Name}]: no buff timer yet — cast");
+					}
+				}
+				_lastPartyBuffTime[key] = utcNow;
+				return member.Id;
+			}
+		}
+		catch (Exception ex)
+		{
+			Log("FindPartyMemberNeedingBuff error: " + ex.Message);
+		}
+		return null;
 	}
 
 	internal bool IsToggleActive(uint referenceDid, string abilityName)
@@ -10608,6 +11569,7 @@ catch { }
 		{
 			BuffOrder = new List<RotationAbility>();
 		}
+		_buffLoopCastUtc.Clear();
 	}
 
 	internal void SaveBuffOrder()

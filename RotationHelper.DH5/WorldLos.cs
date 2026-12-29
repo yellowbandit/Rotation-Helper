@@ -447,6 +447,8 @@ internal static class WorldLos
 	private static bool _initTried;
 	private static int _workerState;
 	private static int _blockSeq;
+	// Which rule of the wall check returned Blocked on the last call.
+	public static string LastRule = "";
 
 	private static uint Key(byte region, byte x, byte y)
 	{
@@ -635,24 +637,83 @@ internal static class WorldLos
 	private const float PassageHalfWidth = 1.1f;
 	private const float PassageMaxTDelta = 0.03f;
 
-	private static float FirstWallHitT(Block block, Vector3 p, Vector3 q)
+	// A prop mesh at the target's own spot (mob huddled against a bookcase,
+	// cage bars or rock) must not block a shot at the mob: the game lets the
+	// arrow reach the body. Wall hits this close to the target end are ignored.
+	// The same holds at the player's own spot: when the chest point starts
+	// inside a prop or mesh edge (debris, platform, shelf the player stands
+	// in), the hit is at the very start of the line and must not block.
+	private const float TargetEndIgnore = 2.0f;
+	private const float PlayerEndIgnore = 1.5f;
+
+	private static bool NearTargetEnd(Vector3 p, Vector3 q, float t)
+	{
+		float hx = p.X + (q.X - p.X) * t;
+		float hy = p.Y + (q.Y - p.Y) * t;
+		float hz = p.Z + (q.Z - p.Z) * t;
+		float dx = hx - q.X;
+		float dy = hy - q.Y;
+		float dz = hz - q.Z;
+		if (dx * dx + dy * dy + dz * dz <= TargetEndIgnore * TargetEndIgnore) return true;
+		dx = hx - p.X;
+		dy = hy - p.Y;
+		dz = hz - p.Z;
+		return dx * dx + dy * dy + dz * dz <= PlayerEndIgnore * PlayerEndIgnore;
+	}
+
+	private static float FirstWallHitT(Block block, Vector3 p, Vector3 q, IReadOnlyList<Vector3> openDoors)
 	{
 		float best = -1f;
 		Tri[] walls = block.Walls;
 		for (int i = 0; i < walls.Length; i++)
 		{
 			float hit = SegmentHitT(p, q, walls[i]);
-			if (hit >= 0f && (best < 0f || hit < best)) best = hit;
+			if (hit >= 0f && (best < 0f || hit < best))
+			{
+				if (NearOpenDoor(walls[i], openDoors)) continue;
+				if (NearTargetEnd(p, q, hit)) continue;
+				best = hit;
+			}
 		}
 		return best;
 	}
 
-	private static bool BlockHasWallBetween(Block block, Vector3 p, Vector3 q)
+	// The static map mesh still holds the door leaves in their closed place
+	// after the door swings open. Wall pieces this close to a door that the
+	// game reports open must not block the shot.
+	private const float OpenDoorRadiusXy = 2.0f;
+	private const float OpenDoorUp = 4.2f;
+	private const float OpenDoorDown = 1.2f;
+
+	private static bool NearOpenDoor(Tri t, IReadOnlyList<Vector3> openDoors)
+	{
+		if (openDoors == null || openDoors.Count == 0) return false;
+		for (int i = 0; i < openDoors.Count; i++)
+		{
+			Vector3 d = openDoors[i];
+			if (t.MaxZ < d.Z - OpenDoorDown || t.MinZ > d.Z + OpenDoorUp) continue;
+			float cx = Math.Clamp(d.X, t.MinX, t.MaxX);
+			float cy = Math.Clamp(d.Y, t.MinY, t.MaxY);
+			float ddx = d.X - cx;
+			float ddy = d.Y - cy;
+			if (ddx * ddx + ddy * ddy <= OpenDoorRadiusXy * OpenDoorRadiusXy) return true;
+		}
+		return false;
+	}
+
+	private static bool BlockHasWallBetween(Block block, Vector3 p, Vector3 q, IReadOnlyList<Vector3> openDoors)
 	{
 		Tri[] walls = block.Walls;
 		for (int i = 0; i < walls.Length; i++)
 		{
-			if (SegmentHits(p, q, walls[i])) return true;
+			float hit = SegmentHitT(p, q, walls[i]);
+			if (hit >= 0f)
+			{
+				if (NearOpenDoor(walls[i], openDoors)) continue;
+				if (NearTargetEnd(p, q, hit)) continue;
+				LastRule = "wall t=" + hit.ToString("F2");
+				return true;
+			}
 		}
 		// The straight line is clear, but it may squeeze through a slit between
 		// two wall pieces. Probe the line parallel to itself on both sides: if
@@ -668,22 +729,97 @@ internal static class WorldLos
 			Vector3 ql = new Vector3(q.X + px, q.Y + py, q.Z);
 			Vector3 pr = new Vector3(p.X - px, p.Y - py, p.Z);
 			Vector3 qr = new Vector3(q.X - px, q.Y - py, q.Z);
-			float tl = FirstWallHitT(block, pl, ql);
+			float tl = FirstWallHitT(block, pl, ql, openDoors);
 			if (tl >= 0.02f && tl <= 0.98f)
 			{
-				float tr = FirstWallHitT(block, pr, qr);
+				float tr = FirstWallHitT(block, pr, qr, openDoors);
 				if (tr >= 0.02f && tr <= 0.98f && MathF.Abs(tl - tr) <= PassageMaxTDelta)
 				{
+					LastRule = "gap";
 					return true;
 				}
 			}
 		}
+		// A tilted ground piece (hill slope, mound, rock top) can hide a target
+		// that stands on top of it: the straight line runs under the surface
+		// over the crest for several units. Count how much of the line is under
+		// any tilted floor; a short dip can be a seam between mesh pieces.
+		float segLen = Vector3.Distance(p, q);
+		float underLen = 0f;
 		Tri[] floors = block.Floors;
 		for (int i = 0; i < floors.Length; i++)
 		{
-			if (SegmentCrossesFloorFromBelow(p, q, floors[i])) return true;
+			if (SegmentCrossesFloorFromBelow(p, q, floors[i])) { LastRule = "floor"; return true; }
+			underLen += SegmentUnderTiltedLength(p, q, floors[i], segLen);
+			if (underLen > TerrainUnderLimit) { LastRule = "under " + underLen.ToString("F1"); return true; }
 		}
 		return false;
+	}
+
+	// Length of the segment that runs below this floor piece by more than
+	// TerrainUnderDepth. Ground slopes are gentle (the hill in the mist area
+	// is under 10 degrees), so level and tilted surfaces both count.
+	// Only longer lines count: a short line to a mob nearby can dip under a
+	// small bump or rock edge in rough cave floors, and that mob is still in
+	// plain view and can be shot.
+	private const float TerrainUnderDepth = 0.3f;
+	private const float TerrainUnderMaxDepth = 1.2f;
+	private const float TerrainUnderLimit = 1.5f;
+	private const float TerrainUnderMinLine = 10f;
+
+	private static float SegmentUnderTiltedLength(Vector3 p, Vector3 q, Tri t, float segLen)
+	{
+		if (segLen < TerrainUnderMinLine) return 0f;
+		Vector3 n = Vector3.Cross(t.B - t.A, t.C - t.A);
+		float nLen = n.Length();
+		if (nLen < 1e-6f) return 0f;
+		float upness = MathF.Abs(n.Z) / nLen;
+		if (upness < 0.15f) return 0f;
+		if (MathF.Min(p.X, q.X) > t.MaxX || MathF.Max(p.X, q.X) < t.MinX) return 0f;
+		if (MathF.Min(p.Y, q.Y) > t.MaxY || MathF.Max(p.Y, q.Y) < t.MinY) return 0f;
+		float ex1 = t.B.X - t.A.X, ey1 = t.B.Y - t.A.Y;
+		float ex2 = t.C.X - t.B.X, ey2 = t.C.Y - t.B.Y;
+		float ex3 = t.A.X - t.C.X, ey3 = t.A.Y - t.C.Y;
+		float s = ex1 * (t.C.Y - t.A.Y) - ey1 * (t.C.X - t.A.X);
+		if (MathF.Abs(s) < 1e-6f) return 0f;
+		float u0 = 0f, u1 = 1f;
+		if (!ClipEdge(p, q, t.A.X, t.A.Y, ex1, ey1, s, ref u0, ref u1)) return 0f;
+		if (!ClipEdge(p, q, t.B.X, t.B.Y, ex2, ey2, s, ref u0, ref u1)) return 0f;
+		if (!ClipEdge(p, q, t.C.X, t.C.Y, ex3, ey3, s, ref u0, ref u1)) return 0f;
+		if (u0 >= u1) return 0f;
+		// If the target end of the line is inside this floor piece and sits
+		// below the surface there (mob feet inside the floor, a body standing
+		// on a ramp, a boss whose position is under the floor), the line is not
+		// going under a hill: it just ends a little below the floor plane.
+		// Such a shortfall must not block the shot.
+		if (u1 >= 0.999f)
+		{
+			float endPlaneZ = t.A.Z - (n.X * (q.X - t.A.X) + n.Y * (q.Y - t.A.Y)) / n.Z;
+			if (endPlaneZ - q.Z > TerrainUnderDepth) return 0f;
+		}
+		// Do not measure near the ends of the line: only the middle stretch
+		// under terrain counts (a hill crest between player and target).
+		float duHead = MathF.Min(0.5f / segLen, 0.25f);
+		float duTail = MathF.Min(1.5f / segLen, 0.35f);
+		u0 = MathF.Max(u0, duHead);
+		u1 = MathF.Min(u1, 1f - duTail);
+		if (u0 >= u1) return 0f;
+		const int samples = 4;
+		int under = 0;
+		for (int k = 0; k < samples; k++)
+		{
+			float u = u0 + (u1 - u0) * (k + 0.5f) / samples;
+			float x = p.X + (q.X - p.X) * u;
+			float y = p.Y + (q.Y - p.Y) * u;
+			float z = p.Z + (q.Z - p.Z) * u;
+			float planeZ = t.A.Z - (n.X * (x - t.A.X) + n.Y * (y - t.A.Y)) / n.Z;
+			float depth = planeZ - z;
+			if (depth > TerrainUnderDepth && depth < TerrainUnderMaxDepth)
+			{
+				under++;
+			}
+		}
+		return segLen * (u1 - u0) * ((float)under / samples);
 	}
 
 	// True when the segment p-q enters the axis-aligned box (slab test).
@@ -742,8 +878,9 @@ internal static class WorldLos
 	// holds the geometry, so the block numbers only decide which blocks to
 	// load, not which blocks to test. Answers Unknown when no loaded block
 	// covers the line yet; the requested blocks are queued in that case.
-	public static LineResult CheckTerrain(Vector3 from, Vector3 to, byte region, byte bx, byte by, byte tx, byte ty)
+	public static LineResult CheckTerrain(Vector3 from, Vector3 to, byte region, byte bx, byte by, byte tx, byte ty, IReadOnlyList<Vector3> openDoors = null)
 	{
+		LastRule = "";
 		if (_loader == null)
 		{
 			return LineResult.Unknown;
@@ -760,7 +897,7 @@ internal static class WorldLos
 			if (b == null || (b.Walls.Length == 0 && b.Floors.Length == 0)) continue;
 			if (!SegmentTouchesBox(p, q, b)) continue;
 			covered = true;
-			if (BlockHasWallBetween(b, p, q)) return LineResult.Blocked;
+			if (BlockHasWallBetween(b, p, q, openDoors)) return LineResult.Blocked;
 		}
 		if (covered) return LineResult.Clear;
 		// Nothing loaded covers this line yet. Queue likely blocks.
