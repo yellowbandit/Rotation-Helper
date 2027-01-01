@@ -60,11 +60,15 @@ internal static class WorldLos
 		// from below and passes through one of them hits the underside of a
 		// floor, so it must count as blocked too.
 		public readonly Tri[] Floors;
+		// True when part of the block (terrain or placed objects) failed to
+		// load. A partial block must not report a line as clear.
+		public readonly bool Partial;
 		public readonly float MinX, MaxX, MinY, MaxY, MinZ, MaxZ;
-		public Block(Tri[] walls, Tri[] floors)
+		public Block(Tri[] walls, Tri[] floors, bool partial = false)
 		{
 			Walls = walls ?? Array.Empty<Tri>();
 			Floors = floors ?? Array.Empty<Tri>();
+			Partial = partial;
 			float minX = float.MaxValue, minY = float.MaxValue, minZ = float.MaxValue;
 			float maxX = float.MinValue, maxY = float.MinValue, maxZ = float.MinValue;
 			for (int i = 0; i < Walls.Length; i++)
@@ -515,15 +519,20 @@ internal static class WorldLos
 				try
 				{
 					Tri[] walls = _loader.LoadWalls(region, x, y, out Tri[] floorTris, out string note);
-					_ready[key] = new Block(walls, floorTris);
-					if (walls.Length == 0 && floorTris.Length == 0)
+					bool partial = note.IndexOf("info:", StringComparison.Ordinal) >= 0 || note.IndexOf("terrain:", StringComparison.Ordinal) >= 0;
+					_ready[key] = new Block(walls, floorTris, partial);
+					if (partial)
+					{
+						_log?.Invoke($"LOS: landblock {region}/{x}/{y} loaded with errors ({note}), walls={walls.Length}");
+					}
+					else if (walls.Length == 0 && floorTris.Length == 0)
 					{
 						_log?.Invoke($"LOS: landblock {region}/{x}/{y} has no solid geometry ({note})");
 					}
 				}
 				catch (Exception ex)
 				{
-					_ready[key] = new Block(Array.Empty<Tri>(), Array.Empty<Tri>());
+					_ready[key] = new Block(Array.Empty<Tri>(), Array.Empty<Tri>(), true);
 					_log?.Invoke($"LOS: landblock {region}/{x}/{y} failed: {ex.GetType().Name}: {ex.Message}");
 				}
 				int count = Interlocked.Increment(ref _blockSeq);
@@ -643,8 +652,8 @@ internal static class WorldLos
 	// The same holds at the player's own spot: when the chest point starts
 	// inside a prop or mesh edge (debris, platform, shelf the player stands
 	// in), the hit is at the very start of the line and must not block.
-	private const float TargetEndIgnore = 2.0f;
-	private const float PlayerEndIgnore = 1.5f;
+	private const float TargetEndIgnore = 0.8f;
+	private const float PlayerEndIgnore = 0.4f;
 
 	private static bool NearTargetEnd(Vector3 p, Vector3 q, float t)
 	{
@@ -890,21 +899,59 @@ internal static class WorldLos
 		// Chest height line so the check ignores things lying on the floor.
 		Vector3 p = new Vector3(from.X, from.Y, from.Z + 1.2f);
 		Vector3 q = new Vector3(to.X, to.Y, to.Z + 1.1f);
-		bool covered = false;
+		// Every map block the line passes near is needed for a clear answer.
+		// Placed geometry can be stored in a block next to the one that holds
+		// the world position, so each cell along the line adds its 8 neighbours.
+		HashSet<uint> needed = new HashSet<uint>();
+		int steps = Math.Max(1, (int)MathF.Ceiling(len / 40f));
+		for (int i = 0; i <= steps; i++)
+		{
+			float u = (float)i / steps;
+			AddNeeded(needed, region, ClampBlock(from.X + (to.X - from.X) * u), ClampBlock(from.Y + (to.Y - from.Y) * u));
+		}
+		// Blocks named by the game's landblock numbers are queued too: the
+		// numbers do not always match the geometry grid.
+		AddNeeded(needed, region, bx, by);
+		AddNeeded(needed, region, tx, ty);
+		bool allReady = true;
+		bool partial = false;
+		foreach (uint key in needed)
+		{
+			if (_ready.TryGetValue(key, out Block blk))
+			{
+				if (blk != null && blk.Partial) partial = true;
+				continue;
+			}
+			allReady = false;
+			Enqueue(region, (byte)((key >> 8) & 0xFF), (byte)(key & 0xFF));
+		}
 		foreach (KeyValuePair<uint, Block> kv in _ready)
 		{
+			if (((byte)(kv.Key >> 16) & 0xFF) != region) continue;
 			Block b = kv.Value;
 			if (b == null || (b.Walls.Length == 0 && b.Floors.Length == 0)) continue;
 			if (!SegmentTouchesBox(p, q, b)) continue;
-			covered = true;
 			if (BlockHasWallBetween(b, p, q, openDoors)) return LineResult.Blocked;
 		}
-		if (covered) return LineResult.Clear;
-		// Nothing loaded covers this line yet. Queue likely blocks.
-		EnqueueAround(region, bx, by);
-		EnqueueAround(region, tx, ty);
-		EnqueueAround(region, ClampBlock(from.X), ClampBlock(from.Y));
-		EnqueueAround(region, ClampBlock(to.X), ClampBlock(to.Y));
-		return LineResult.Unknown;
+		if (!allReady || partial) return LineResult.Unknown;
+		return LineResult.Clear;
 	}
+
+	private static void AddNeeded(HashSet<uint> needed, byte region, byte x, byte y)
+	{
+		for (int dx = -1; dx <= 1; dx++)
+		{
+			int nx = x + dx;
+			if (nx < 0 || nx > 255) continue;
+			for (int dy = -1; dy <= 1; dy++)
+			{
+				int ny = y + dy;
+				if (ny < 0 || ny > 255) continue;
+				needed.Add(Key(region, (byte)nx, (byte)ny));
+			}
+		}
+	}
+
+	// True when the map geometry is available at all (client files were found).
+	public static bool Enabled => _loader != null;
 }

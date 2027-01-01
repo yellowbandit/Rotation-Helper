@@ -115,40 +115,36 @@ public class BuffManager : IDisposable
 		}
 	}
 
-	internal void RefreshCache()
-	{
-		if (_gameData == null)
-		{
-			return;
-		}
-		try
-		{
-			_currentEntity = _gameData.GetCurrentCharacterAsync().ConfigureAwait(false).GetAwaiter().GetResult();
-		}
-		catch
-		{
-		}
-		try
-		{
-			_selectedObject = _gameData.GetSelectedObjectAsync().ConfigureAwait(false).GetAwaiter().GetResult();
-		}
-		catch
-		{
-		}
-		try
-		{
-			_entities = _gameData.GetEntitiesAsync().ConfigureAwait(false).GetAwaiter().GetResult();
-		}
-		catch
-		{
-		}
-	}
 
 	private readonly IDdoEventProvider _eventProvider;
 
+	// Single effect tracker: one entry per active effect, keyed by EffectId.
+	// Filled by the effect events and reconciled with the game's effect store
+	// (GetActiveEffects) by SyncFromStore. Every buff/effect check reads from here.
 	private readonly ConcurrentDictionary<int, BuffEffectState> _activeEffects = new ConcurrentDictionary<int, BuffEffectState>();
 
+	private readonly object _trackerLock = new object();
+
+	private DateTime _lastStoreSyncUtc = DateTime.MinValue;
+
+	private uint _lastAreaDid;
+
 	private readonly GameDataCache _gameCache;
+
+	private const uint PropEffectSpellDid = 268438963u;
+
+	private const uint PropEffectHarmful = 268438089u;
+
+	private sealed class EffectTemplateInfo
+	{
+		public uint SpellDid;
+
+		public bool Harmful;
+
+		public string Name;
+	}
+
+	private readonly ConcurrentDictionary<int, EffectTemplateInfo> _effectTemplateCache = new ConcurrentDictionary<int, EffectTemplateInfo>();
 
 	public BuffManager(IDdoGameDataProvider gameDataProvider, IDdoEventProvider eventProvider, string configDir, Action<string> log, GameDataCache gameCache = null)
 	{
@@ -194,7 +190,12 @@ public class BuffManager : IDisposable
 			{
 				_log("BuffManager: OnLogin — resetting state");
 				_lastFired.Clear();
-				_activeEffects.Clear();
+				lock (_trackerLock)
+				{
+					_activeEffects.Clear();
+				}
+				_lastStoreSyncUtc = DateTime.MinValue;
+				_lastAreaDid = 0u;
 				_stancesInitialized = false;
 				_zoneChangeCount = 0;
 				_lastZoneChangeCount = 0;
@@ -206,7 +207,11 @@ public class BuffManager : IDisposable
 				_log("BuffManager: OnLogout — saving profile");
 				SaveProfile();
 				_lastFired.Clear();
-				_activeEffects.Clear();
+				lock (_trackerLock)
+				{
+					_activeEffects.Clear();
+				}
+				_lastStoreSyncUtc = DateTime.MinValue;
 				_stancesInitialized = false;
 				return Task.CompletedTask;
 			});
@@ -218,8 +223,17 @@ public class BuffManager : IDisposable
 			eventProvider.OnProgressStop.AddHandler(delegate
 			{
 				_progressActive = false;
+				return Task.CompletedTask;
+			});
+			eventProvider.OnMapAreaChange.AddHandler(delegate(uint newAreaDid)
+			{
+				if (newAreaDid == _lastAreaDid)
+				{
+					return Task.CompletedTask;
+				}
+				_lastAreaDid = newAreaDid;
 				Interlocked.Increment(ref _zoneChangeCount);
-				_log("BuffManager: OnProgressStop — zone change detected");
+				_log($"BuffManager: area change detected (0x{newAreaDid:X8})");
 				return Task.CompletedTask;
 			});
 			eventProvider.OnEffectExpress.AddHandler(delegate(IEffectExpress effect)
@@ -229,20 +243,32 @@ public class BuffManager : IDisposable
 					if (effect != null)
 					{
 						int effectId = effect.EffectId.GetValueOrDefault();
-						BuffEffectState state = new BuffEffectState
-						{
-							EffectId = effectId,
-							EffectDid = effect.EffectDid,
-							Duration = effect.Duration.GetValueOrDefault(),
-							IsPaused = false,
-							ApplicationTimeUtc = DateTime.UtcNow,
-							LastUpdateUtc = DateTime.UtcNow
-						};
 						if (effectId != 0)
 						{
-							_activeEffects[effectId] = state;
+							DateTime now = DateTime.UtcNow;
+							float duration = (effect.Duration.HasValue && effect.Duration.Value > 0f) ? effect.Duration.Value : -1f;
+							BuffEffectState state = new BuffEffectState
+							{
+								EffectId = effectId,
+								EffectDid = effect.EffectDid,
+								Duration = duration,
+								OriginalDuration = duration,
+								IsPaused = false,
+								ApplicationTimeUtc = now,
+								LastUpdateUtc = now
+							};
+							if (duration > 0f)
+							{
+								// ApplicationTimestamp is an offset from the client notification time.
+								state.ExpirationUtc = now.AddSeconds((double)duration + effect.ApplicationTimestamp.GetValueOrDefault());
+							}
+							FillEffectInfo(state, effect.Properties);
+							lock (_trackerLock)
+							{
+								_activeEffects[effectId] = state;
+							}
+							RememberSpellDid(state);
 						}
-						CaptureEffectDidFromExpress(effect);
 					}
 				}
 				catch (Exception ex)
@@ -255,7 +281,10 @@ public class BuffManager : IDisposable
 			{
 				try
 				{
-					_activeEffects.TryRemove(effectId, out var _);
+					lock (_trackerLock)
+					{
+						_activeEffects.TryRemove(effectId, out var _);
+					}
 				}
 				catch (Exception ex)
 				{
@@ -267,11 +296,39 @@ public class BuffManager : IDisposable
 			{
 				try
 				{
-					if (update != null && _activeEffects.TryGetValue(update.EffectId, out var state))
+					if (update == null)
 					{
-						state.Duration = update.RemainingSeconds;
-						state.IsPaused = update.IsPaused;
-						state.LastUpdateUtc = DateTime.UtcNow;
+						return Task.CompletedTask;
+					}
+					BuffEffectState state = null;
+					lock (_trackerLock)
+					{
+						if (!_activeEffects.TryGetValue(update.EffectId, out state))
+						{
+							// The effect landed before this plugin saw the express event (for example after a reload).
+							IActiveEffect storeEffect = FindInStore(update.EffectId);
+							if (storeEffect != null)
+							{
+								state = CreateFromStore(storeEffect, DateTime.UtcNow);
+								_activeEffects[update.EffectId] = state;
+							}
+						}
+						if (state != null)
+						{
+							if (update.OriginalDuration > 0f)
+							{
+								state.OriginalDuration = update.OriginalDuration;
+							}
+							state.Duration = (update.RemainingSeconds < 0) ? -1f : (float)update.RemainingSeconds;
+							state.IsPaused = update.IsPaused;
+							state.HasDurationUpdate = true;
+							state.ExpirationUtc = null;
+							state.LastUpdateUtc = DateTime.UtcNow;
+						}
+					}
+					if (state != null)
+					{
+						RememberSpellDid(state);
 					}
 				}
 				catch (Exception ex)
@@ -283,26 +340,141 @@ public class BuffManager : IDisposable
 		}
 	}
 
-	private void CaptureEffectDidFromExpress(IEffectExpress effect)
+	private IPropertyCollection GetEffectProps(int effectDid)
 	{
+		if (effectDid == 0 || _propertyMaster == null)
+		{
+			return null;
+		}
 		try
 		{
-			if (_propertyMaster == null || effect.EffectDid == 0)
+			return _propertyMaster.GetPropertyCollection((uint)effectDid);
+		}
+		catch
+		{
+			return null;
+		}
+	}
+
+	private static uint ReadUIntProperty(IProperty property)
+	{
+		if (property is IUInt32Property u && u.UInt32Value.HasValue)
+		{
+			return u.UInt32Value.Value;
+		}
+		if (property is IInt32Property i && i.Int32Value.HasValue)
+		{
+			return (uint)i.Int32Value.Value;
+		}
+		if (property is IByteProperty b)
+		{
+			return b.ByteValue;
+		}
+		return 0u;
+	}
+
+	// Records the effect's spell DID (Effect_SpellDID), display name and
+	// harmful flag, once per effect. This is what links a hotbar spell
+	// (ReferenceDid) to the effect it puts on the character.
+	private void FillEffectInfo(BuffEffectState state, IReadOnlyList<IProperty> properties)
+	{
+		if (state == null)
+		{
+			return;
+		}
+		uint spellDid = 0u;
+		bool harmful = false;
+		bool hasHarmful = false;
+		if (properties != null)
+		{
+			foreach (IProperty property in properties)
 			{
-				return;
-			}
-			IPropertyCollection effectProps = _propertyMaster.GetPropertyCollection((uint)effect.EffectDid);
-			if (effectProps == null)
-			{
-				return;
-			}
-			foreach (IProperty property in effectProps.Properties)
-			{
-				if (!(property is IArrayProperty arr))
+				if (property == null)
 				{
 					continue;
 				}
-				foreach (IProperty entry in arr.Properties)
+				if (property.PropertyId == PropEffectSpellDid)
+				{
+					spellDid = ReadUIntProperty(property);
+				}
+				else if (property.PropertyId == PropEffectHarmful)
+				{
+					harmful = ReadUIntProperty(property) != 0;
+					hasHarmful = true;
+				}
+			}
+		}
+		EffectTemplateInfo info = GetEffectTemplateInfo(state.EffectDid);
+		if (info != null)
+		{
+			if (spellDid == 0u)
+			{
+				spellDid = info.SpellDid;
+			}
+			if (!hasHarmful)
+			{
+				harmful = info.Harmful;
+			}
+			if (string.IsNullOrEmpty(state.Name))
+			{
+				state.Name = info.Name;
+			}
+		}
+		if (spellDid != 0u)
+		{
+			state.SpellDid = spellDid;
+		}
+		state.IsHarmful = harmful;
+		state.InfoFilled = true;
+	}
+
+	// Template data (spell DID, name, harmful flag) never changes, so it is
+	// looked up once per EffectDid and cached for every later express.
+	private EffectTemplateInfo GetEffectTemplateInfo(int effectDid)
+	{
+		if (effectDid == 0)
+		{
+			return null;
+		}
+		if (_effectTemplateCache.TryGetValue(effectDid, out EffectTemplateInfo cached))
+		{
+			return cached;
+		}
+		IPropertyCollection effectProps = GetEffectProps(effectDid);
+		if (effectProps == null)
+		{
+			return null;
+		}
+		EffectTemplateInfo info = new EffectTemplateInfo
+		{
+			SpellDid = ReadUIntProperty(effectProps.GetProperty(PropEffectSpellDid)),
+			Harmful = ReadUIntProperty(effectProps.GetProperty(PropEffectHarmful)) != 0,
+			Name = RotationHelperPlugin.ExtractTextFromProps(effectProps, (uint)effectDid, _propertyMaster)
+		};
+		if (info.SpellDid == 0u)
+		{
+			info.SpellDid = ScanPropsForSpellDid(effectProps);
+		}
+		if (info.SpellDid != 0u || !string.IsNullOrEmpty(info.Name) || info.Harmful)
+		{
+			_effectTemplateCache[effectDid] = info;
+		}
+		return info;
+	}
+
+	// Fallback for effects that do not fill Effect_SpellDID directly: the
+	// spell DID can sit in an array entry of the effect template.
+	private static uint ScanPropsForSpellDid(IPropertyCollection effectProps)
+	{
+		try
+		{
+			foreach (IProperty property in effectProps.Properties)
+			{
+				if (!(property is IArrayProperty array))
+				{
+					continue;
+				}
+				foreach (IProperty entry in array.Properties)
 				{
 					if (!(entry is IPropertyCollection entryProps))
 					{
@@ -310,19 +482,10 @@ public class BuffManager : IDisposable
 					}
 					foreach (IProperty ep in entryProps.Properties)
 					{
-						uint actionDid = 0u;
-						if (ep is IUInt32Property u32 && u32.UInt32Value.HasValue && u32.UInt32Value.Value > 1879048192 && u32.UInt32Value.Value < 1895825407)
+						uint value = ReadUIntProperty(ep);
+						if (value > 1879048192u && value < 1895825407u)
 						{
-							actionDid = u32.UInt32Value.Value;
-						}
-						else if (ep is IInt32Property i32 && i32.Int32Value.HasValue && i32.Int32Value.Value > 1879048192 && i32.Int32Value.Value < 1895825407)
-						{
-							actionDid = (uint)i32.Int32Value.Value;
-						}
-						if (actionDid != 0 && _gameCache != null && _gameCache.GetCachedEffectDid(actionDid) == 0)
-						{
-							_gameCache.CacheEffectDid(actionDid, (uint)effect.EffectDid);
-							_log($"Effect DID captured: action 0x{actionDid:X8} → effect 0x{effect.EffectDid:X8}");
+							return value;
 						}
 					}
 				}
@@ -331,6 +494,51 @@ public class BuffManager : IDisposable
 		catch
 		{
 		}
+		return 0u;
+	}
+
+	private void RememberSpellDid(BuffEffectState state)
+	{
+		if (state == null || state.SpellDid == 0u || state.EffectDid == 0 || _gameCache == null)
+		{
+			return;
+		}
+		if (_gameCache.GetCachedEffectDid(state.SpellDid) != 0u)
+		{
+			return;
+		}
+		_gameCache.CacheEffectDid(state.SpellDid, (uint)state.EffectDid);
+		string label = string.IsNullOrEmpty(state.Name) ? "?" : state.Name;
+		_log($"Effect DID captured: spell 0x{state.SpellDid:X8} ({label}) → effect 0x{state.EffectDid:X8}");
+	}
+
+	private static string CleanEffectName(string name)
+	{
+		if (string.IsNullOrEmpty(name))
+		{
+			return "";
+		}
+		string text = name.Trim();
+		if (text.StartsWith("Spell: ", StringComparison.OrdinalIgnoreCase))
+		{
+			text = text.Substring(7).Trim();
+		}
+		return text;
+	}
+
+	private static bool EffectNameMatches(string effectName, string abilityName)
+	{
+		string text = CleanEffectName(effectName);
+		string text2 = CleanEffectName(abilityName);
+		if (text.Length == 0 || text2.Length == 0)
+		{
+			return false;
+		}
+		if (string.Equals(text, text2, StringComparison.OrdinalIgnoreCase))
+		{
+			return true;
+		}
+		return string.Equals(RotationHelperPlugin.SimplifyName(text), RotationHelperPlugin.SimplifyName(text2), StringComparison.OrdinalIgnoreCase);
 	}
 
 	public void LoadProfile()
@@ -391,6 +599,7 @@ public class BuffManager : IDisposable
 		// guard acquired by Interlocked.CompareExchange above
 		try
 		{
+			SyncFromStore(force: true);
 			DateTime utcNow = DateTime.UtcNow;
 			int num = Volatile.Read(in _zoneChangeCount);
 			if (num != _lastZoneChangeCount)
@@ -461,404 +670,280 @@ public class BuffManager : IDisposable
 		{
 			return false;
 		}
+		return GetEffectRemaining(effectDid, effectDid, null).IsActive;
+	}
+
+	// True when the tracked effects hold this spell or effect DID (or its name).
+	public bool IsEffectActive(uint spellDid, string abilityName)
+	{
+		return GetEffectRemaining(spellDid, 0u, abilityName).IsActive;
+	}
+
+	// The one lookup used by every buff/effect check. Matches the tracker by
+	// effect DID, then by spell DID (Effect_SpellDID), then by the captured
+	// action->effect mapping, then by name (harmful effects never match by name).
+	public BuffRemaining GetEffectRemaining(uint spellDid, uint effectDid, string name)
+	{
 		try
 		{
-			if (_activeEffects.Count > 0)
+			SyncFromStore();
+			uint cachedEffectDid = 0;
+			if (spellDid != 0 && _gameCache != null)
+			{
+				cachedEffectDid = _gameCache.GetCachedEffectDid(spellDid);
+			}
+			DateTime utcNow = DateTime.UtcNow;
+			BuffRemaining best = null;
+			lock (_trackerLock)
 			{
 				foreach (BuffEffectState state in _activeEffects.Values)
 				{
-					if (state.EffectDid == (int)effectDid)
+					bool match = (effectDid != 0 && (uint)state.EffectDid == effectDid)
+						|| (spellDid != 0 && ((uint)state.EffectDid == spellDid || state.SpellDid == spellDid))
+						|| (cachedEffectDid != 0 && (uint)state.EffectDid == cachedEffectDid);
+					if (!match && !string.IsNullOrEmpty(name) && !state.IsHarmful)
 					{
-						if (state.Duration == -1f || state.Duration > 0f)
+						match = EffectNameMatches(state.Name, name);
+					}
+					if (!match)
+					{
+						continue;
+					}
+					int remaining = RemainingSecondsFor(state, utcNow);
+					if (remaining <= 0)
+					{
+						continue;
+					}
+					if (best == null || remaining > best.RemainingSeconds)
+					{
+						best = new BuffRemaining
 						{
-							return true;
-						}
+							IsActive = true,
+							RemainingSeconds = remaining
+						};
 					}
 				}
 			}
+			return best ?? new BuffRemaining
+			{
+				IsActive = false,
+				RemainingSeconds = 0
+			};
 		}
 		catch
 		{
+			return new BuffRemaining
+			{
+				IsActive = false,
+				RemainingSeconds = 0
+			};
 		}
-		return false;
 	}
 
 	public bool IsBuffActive(AutoBuffConfig buff)
 	{
-		try
-		{
-			uint num = buff.EffectDid ?? buff.ActionDid;
-			if (num == 0)
-			{
-				return false;
-			}
-			bool flag = false;
-			bool flag2 = _activeEffects.Count > 0;
-			if (flag2)
-			{
-				foreach (BuffEffectState state in _activeEffects.Values)
-				{
-					if (state.EffectDid != (int)num)
-					{
-						continue;
-					}
-					if (state.Duration == -1f)
-					{
-						return true;
-					}
-					if (state.Duration > 0f && !state.IsPaused)
-					{
-						flag = true;
-						break;
-					}
-					if (state.Duration > 0f && state.IsPaused)
-					{
-						flag = true;
-						break;
-					}
-				}
-				if (flag)
-				{
-					return true;
-				}
-			}
-			IReadOnlyDictionary<int, IActiveEffect> readOnlyDictionary = _gameDataProvider?.GetActiveEffects();
-			if (readOnlyDictionary == null || readOnlyDictionary.Count == 0)
-			{
-				return false;
-			}
-			foreach (KeyValuePair<int, IActiveEffect> item in readOnlyDictionary)
-			{
-				IActiveEffect value = item.Value;
-				if (value.EffectDid != (int)num)
-				{
-					continue;
-				}
-				if (value.Duration.GetValueOrDefault() == -1f)
-				{
-					return true;
-				}
-				if (value.Duration.HasValue && !(value.Duration <= 0f))
-				{
-					DateTime? dateTime = (Dh5Compat.EffectExpiration(value));
-					if (dateTime.HasValue && dateTime.Value > DateTime.UtcNow)
-					{
-						return true;
-					}
-				}
-			}
-			if (!buff.EffectDid.HasValue && buff.ActionDid != 0)
-			{
-				uint num2 = 0u;
-				try
-				{
-					IEntity entity = _currentEntity;
-					if (entity != null && _propertyMaster != null)
-					{
-						foreach (KeyValuePair<int, IActiveEffect> item2 in readOnlyDictionary)
-						{
-							IPropertyCollection propertyCollection = _propertyMaster.GetPropertyCollection((uint)item2.Value.EffectDid);
-							if (propertyCollection == null)
-							{
-								continue;
-							}
-							foreach (IProperty property in propertyCollection.Properties)
-							{
-								if (property is IUInt32Property { UInt32Value: var uInt32Value } && uInt32Value == buff.ActionDid)
-								{
-									num2 = (uint)item2.Value.EffectDid;
-									buff.EffectDid = num2;
-									return true;
-								}
-							}
-						}
-					}
-				}
-				catch
-				{
-				}
-			}
-			return false;
-		}
-		catch
-		{
-			return false;
-		}
+		return GetBuffRemaining(buff).IsActive;
 	}
 
 	public BuffRemaining GetBuffRemaining(AutoBuffConfig buff)
 	{
+		if (buff == null)
+		{
+			return new BuffRemaining
+			{
+				IsActive = false
+			};
+		}
+		return GetEffectRemaining(buff.ActionDid, buff.EffectDid ?? 0u, buff.Name);
+	}
+
+	// Learns the real duration of an effect from the tracker (used for buff
+	// timers instead of guessing or waiting for the effect to expire).
+	public bool TryGetDuration(uint spellOrEffectDid, out float durationSeconds, out DateTime startedUtc)
+	{
+		durationSeconds = 0f;
+		startedUtc = DateTime.MinValue;
+		if (spellOrEffectDid == 0)
+		{
+			return false;
+		}
+		SyncFromStore();
+		DateTime utcNow = DateTime.UtcNow;
+		lock (_trackerLock)
+		{
+			foreach (BuffEffectState state in _activeEffects.Values)
+			{
+				if ((uint)state.EffectDid != spellOrEffectDid && state.SpellDid != spellOrEffectDid)
+				{
+					continue;
+				}
+				float original = (state.OriginalDuration > 10f) ? state.OriginalDuration : 0f;
+				if (original <= 10f)
+				{
+					continue;
+				}
+				int remaining = RemainingSecondsFor(state, utcNow);
+				if (remaining <= 0 || remaining == int.MaxValue)
+				{
+					continue;
+				}
+				durationSeconds = original;
+				startedUtc = utcNow.AddSeconds(-Math.Max(0.0, (double)original - remaining));
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private BuffEffectState CreateFromStore(IActiveEffect effect, DateTime now)
+	{
+		float duration = (effect.Duration.HasValue && effect.Duration.Value > 0f) ? effect.Duration.Value : -1f;
+		BuffEffectState state = new BuffEffectState
+		{
+			EffectId = effect.EffectId,
+			EffectDid = effect.EffectDid,
+			Duration = duration,
+			OriginalDuration = duration,
+			IsPaused = effect.IsPaused,
+			ApplicationTimeUtc = now,
+			LastUpdateUtc = now,
+			ExpirationUtc = (duration == -1f) ? null : Dh5Compat.EffectExpiration(effect)
+		};
+		FillEffectInfo(state, effect.Properties);
+		return state;
+	}
+
+	private IActiveEffect FindInStore(int effectId)
+	{
 		try
 		{
-			// (debug file trace removed: was writing hudentry.log every call)
-			uint num = buff.EffectDid ?? buff.ActionDid;
-			if (num == 0)
+			IReadOnlyDictionary<int, IActiveEffect> store = _gameDataProvider?.GetActiveEffects();
+			if (store != null && store.TryGetValue(effectId, out IActiveEffect effect))
 			{
-				return new BuffRemaining
-				{
-					IsActive = false
-				};
-			}
-			if (_activeEffects.Count > 0)
-			{
-				foreach (BuffEffectState state in _activeEffects.Values)
-				{
-					if (state.EffectDid != (int)num)
-					{
-						continue;
-					}
-					if (state.Duration == -1f)
-					{
-						return new BuffRemaining
-						{
-							IsActive = true,
-							RemainingSeconds = int.MaxValue
-						};
-					}
-					if (state.Duration > 0f)
-					{
-						int remainingSeconds = (int)state.Duration;
-						if (state.IsPaused)
-						{
-							return new BuffRemaining
-							{
-								IsActive = true,
-								RemainingSeconds = remainingSeconds
-							};
-						}
-						double elapsed = (DateTime.UtcNow - state.LastUpdateUtc).TotalSeconds;
-						int num3 = Math.Max(0, remainingSeconds - (int)elapsed);
-						return new BuffRemaining
-						{
-							IsActive = num3 > 0,
-							RemainingSeconds = num3
-						};
-					}
-				}
-			}
-			IReadOnlyDictionary<int, IActiveEffect> readOnlyDictionary = null;
-			try { readOnlyDictionary = _gameDataProvider?.GetActiveEffects(); } catch { }
-			// (debug file trace removed: was writing buffdebug.log every call)
-			if (readOnlyDictionary != null && readOnlyDictionary.Count > 0)
-			{
-				foreach (KeyValuePair<int, IActiveEffect> item in readOnlyDictionary)
-				{
-					IActiveEffect value = item.Value;
-					if (value.EffectDid != (int)num)
-					{
-						continue;
-					}
-					if (value.Duration.GetValueOrDefault() == -1f)
-					{
-						return new BuffRemaining
-						{
-							IsActive = true,
-							RemainingSeconds = int.MaxValue
-						};
-					}
-					if (value.Duration.HasValue && !(value.Duration <= 0f))
-					{
-						DateTime? dateTime = (Dh5Compat.EffectExpiration(value));
-						if (dateTime.HasValue && dateTime.Value > DateTime.UtcNow)
-						{
-							int remainingSeconds2 = (int)(dateTime.Value - DateTime.UtcNow).TotalSeconds;
-							return new BuffRemaining
-							{
-								IsActive = true,
-								RemainingSeconds = remainingSeconds2
-							};
-						}
-					}
-				}
-				if (!string.IsNullOrEmpty(buff.Name))
-				{
-					IPropertyMaster namePm = _gameDataProvider?.PropertyMaster;
-					if (namePm != null)
-					{
-						foreach (KeyValuePair<int, IActiveEffect> nameItem in readOnlyDictionary)
-						{
-							IPropertyCollection nameProps = namePm.GetPropertyCollection((uint)nameItem.Value.EffectDid);
-							if (nameProps == null)
-							{
-								continue;
-							}
-							string effText = RotationHelperPlugin.ExtractTextFromProps(nameProps, (uint)nameItem.Value.EffectDid, namePm);
-							if (string.IsNullOrEmpty(effText))
-							{
-								// (debug file trace removed)
-								continue;
-							}
-							string stripped = effText.StartsWith("Spell: ", StringComparison.OrdinalIgnoreCase) ? effText.Substring(7) : effText;
-							// (debug file trace removed)
-							if (!string.Equals(stripped.Trim(), buff.Name.Trim(), StringComparison.OrdinalIgnoreCase) && !stripped.Trim().Contains(buff.Name.Trim(), StringComparison.OrdinalIgnoreCase) && !buff.Name.Trim().Contains(stripped.Trim(), StringComparison.OrdinalIgnoreCase))
-							{
-								continue;
-							}
-							float nameDuration = nameItem.Value.Duration.GetValueOrDefault();
-							if (nameDuration == -1f)
-							{
-								return new BuffRemaining
-								{
-									IsActive = true,
-									RemainingSeconds = int.MaxValue
-								};
-							}
-							DateTime? nameExpiry = Dh5Compat.EffectExpiration(nameItem.Value);
-							int nameRemaining = (nameExpiry.HasValue ? (int)Math.Max(0.0, (nameExpiry.Value - DateTime.UtcNow).TotalSeconds) : (int)Math.Max(0f, nameDuration));
-							return new BuffRemaining
-							{
-								IsActive = true,
-								RemainingSeconds = nameRemaining
-							};
-						}
-					}
-				}
-				return new BuffRemaining
-				{
-					IsActive = false
-				};
-			}
-			if (!string.IsNullOrEmpty(buff.Name))
-			{
-				IPropertyMaster namePm2 = _gameDataProvider?.PropertyMaster;
-				if (namePm2 != null && readOnlyDictionary != null)
-				{
-					foreach (KeyValuePair<int, IActiveEffect> nameItem in readOnlyDictionary)
-					{
-						IPropertyCollection nameProps = namePm2.GetPropertyCollection((uint)nameItem.Value.EffectDid);
-						if (nameProps == null)
-						{
-							continue;
-						}
-						string effText = RotationHelperPlugin.ExtractTextFromProps(nameProps, (uint)nameItem.Value.EffectDid, namePm2);
-						if (string.IsNullOrEmpty(effText))
-						{
-							continue;
-						}
-						if (effText.StartsWith("Spell: ", StringComparison.OrdinalIgnoreCase))
-						{
-							effText = effText.Substring(7);
-						}
-						if (!string.Equals(effText.Trim(), buff.Name.Trim(), StringComparison.OrdinalIgnoreCase) && !effText.Trim().Contains(buff.Name.Trim(), StringComparison.OrdinalIgnoreCase) && !buff.Name.Trim().Contains(effText.Trim(), StringComparison.OrdinalIgnoreCase))
-						{
-							continue;
-						}
-						float nameDuration = nameItem.Value.Duration.GetValueOrDefault();
-						if (nameDuration == -1f)
-						{
-							return new BuffRemaining
-							{
-								IsActive = true,
-								RemainingSeconds = int.MaxValue
-							};
-						}
-						DateTime? nameExpiry = Dh5Compat.EffectExpiration(nameItem.Value);
-						int nameRemaining = (nameExpiry.HasValue ? (int)Math.Max(0.0, (nameExpiry.Value - DateTime.UtcNow).TotalSeconds) : (int)Math.Max(0f, nameDuration));
-						return new BuffRemaining
-						{
-							IsActive = true,
-							RemainingSeconds = nameRemaining
-						};
-					}
-				}
-			}
-			if (!string.IsNullOrEmpty(buff.Name))
-			{
-				IPropertyMaster namePm2 = _gameDataProvider?.PropertyMaster;
-				if (namePm2 != null && readOnlyDictionary != null)
-				{
-					foreach (KeyValuePair<int, IActiveEffect> nameItem in readOnlyDictionary)
-					{
-						IPropertyCollection nameProps = namePm2.GetPropertyCollection((uint)nameItem.Value.EffectDid);
-						if (nameProps == null)
-						{
-							continue;
-						}
-						string effText = RotationHelperPlugin.ExtractTextFromProps(nameProps, (uint)nameItem.Value.EffectDid, namePm2);
-						if (string.IsNullOrEmpty(effText))
-						{
-							continue;
-						}
-						if (effText.StartsWith("Spell: ", StringComparison.OrdinalIgnoreCase))
-						{
-							effText = effText.Substring(7);
-						}
-						if (!string.Equals(effText.Trim(), buff.Name.Trim(), StringComparison.OrdinalIgnoreCase) && !effText.Trim().Contains(buff.Name.Trim(), StringComparison.OrdinalIgnoreCase) && !buff.Name.Trim().Contains(effText.Trim(), StringComparison.OrdinalIgnoreCase))
-						{
-							continue;
-						}
-						float nameDuration = nameItem.Value.Duration.GetValueOrDefault();
-						if (nameDuration == -1f)
-						{
-							return new BuffRemaining
-							{
-								IsActive = true,
-								RemainingSeconds = int.MaxValue
-							};
-						}
-						DateTime? nameExpiry = Dh5Compat.EffectExpiration(nameItem.Value);
-						int nameRemaining = (nameExpiry.HasValue ? (int)Math.Max(0.0, (nameExpiry.Value - DateTime.UtcNow).TotalSeconds) : (int)Math.Max(0f, nameDuration));
-						return new BuffRemaining
-						{
-							IsActive = true,
-							RemainingSeconds = nameRemaining
-						};
-					}
-				}
+				return effect;
 			}
 		}
 		catch
 		{
 		}
-		return new BuffRemaining
-		{
-			IsActive = false
-		};
+		return null;
 	}
 
-	private bool ShouldRecastBuff(AutoBuffConfig buff)
+	private static int RemainingSecondsFor(BuffEffectState state, DateTime now)
 	{
-		BuffRemaining buffRemaining = GetBuffRemaining(buff);
-		if (!buffRemaining.IsActive)
+		if (state == null)
 		{
-			return true;
+			return 0;
 		}
-		if (buffRemaining.RemainingSeconds < buff.RecastThresholdSeconds)
+		if (state.Duration == -1f)
 		{
-			return true;
+			return int.MaxValue;
 		}
-		if (buff.DurationSeconds > 0 && (double)buffRemaining.RemainingSeconds < (double)buff.DurationSeconds * 0.2)
+		if (state.HasDurationUpdate)
 		{
-			return true;
+			if (state.IsPaused)
+			{
+				return (int)Math.Max(0f, state.Duration);
+			}
+			double elapsed = (now - state.LastUpdateUtc).TotalSeconds;
+			return (int)Math.Max(0.0, (double)state.Duration - elapsed);
 		}
-		return false;
+		if (state.ExpirationUtc.HasValue)
+		{
+			return (int)Math.Max(0.0, (state.ExpirationUtc.Value - now).TotalSeconds);
+		}
+		if (state.Duration > 0f)
+		{
+			if (state.IsPaused)
+			{
+				return (int)state.Duration;
+			}
+			double elapsed2 = (now - state.LastUpdateUtc).TotalSeconds;
+			return (int)Math.Max(0.0, (double)state.Duration - elapsed2);
+		}
+		return 0;
 	}
 
-	private void FireBuff(AutoBuffConfig buff)
+	// Reconciles the tracker with the game's active-effect store (current
+	// character only). The store feeds the same data as the effect events, so
+	// it fills gaps after a reload and drops effects the game no longer lists.
+	// Remaining time from OnEffectUpdateDuration wins over the store's
+	// Expiration, which is based on the original duration.
+	private void SyncFromStore(bool force = false)
 	{
-		if (buff.ActionDid == 0 && buff.CommandValue == 0)
+		DateTime utcNow = DateTime.UtcNow;
+		if (!force && (utcNow - _lastStoreSyncUtc).TotalMilliseconds < 250.0)
 		{
 			return;
 		}
+		_lastStoreSyncUtc = utcNow;
+		IReadOnlyDictionary<int, IActiveEffect> store;
 		try
 		{
-			if (buff.CommandValue != 0)
-			{
-				_gameDataProvider?.SendInput(buff.CommandValue);
-			}
-			else if (buff.ActionDid != 0)
-			{
-				_log($"BuffManager: fire buff [{buff.Name}] via DID 0x{buff.ActionDid:X8} (no command cached)");
-				return;
-			}
-			_lastFired[buff.ActionDid] = DateTime.UtcNow;
-			_log("BuffManager: recast [" + buff.Name + "]");
+			store = _gameDataProvider?.GetActiveEffects();
 		}
-		catch (Exception ex)
+		catch
 		{
-			_log("BuffManager: fire buff error [" + buff.Name + "]: " + ex.Message);
+			return;
+		}
+		if (store == null)
+		{
+			return;
+		}
+		lock (_trackerLock)
+		{
+			HashSet<int> seen = new HashSet<int>();
+			foreach (KeyValuePair<int, IActiveEffect> item in store)
+			{
+				IActiveEffect effect = item.Value;
+				if (effect == null)
+				{
+					continue;
+				}
+				int id = (item.Key != 0) ? item.Key : effect.EffectId;
+				if (id == 0)
+				{
+					continue;
+				}
+				seen.Add(id);
+				if (_activeEffects.TryGetValue(id, out BuffEffectState state))
+				{
+					if (state.EffectDid == 0)
+					{
+						state.EffectDid = effect.EffectDid;
+					}
+					if (!state.InfoFilled)
+					{
+						FillEffectInfo(state, effect.Properties);
+					}
+					if (!state.HasDurationUpdate)
+					{
+						float duration = (effect.Duration.HasValue && effect.Duration.Value > 0f) ? effect.Duration.Value : -1f;
+						state.Duration = duration;
+						state.OriginalDuration = duration;
+						state.IsPaused = effect.IsPaused;
+						state.ExpirationUtc = (duration == -1f) ? null : Dh5Compat.EffectExpiration(effect);
+						state.LastUpdateUtc = utcNow;
+					}
+				}
+				else
+				{
+					state = CreateFromStore(effect, utcNow);
+					_activeEffects[id] = state;
+				}
+				RememberSpellDid(state);
+			}
+			foreach (int key in _activeEffects.Keys.ToList())
+			{
+				if (!seen.Contains(key))
+				{
+					_activeEffects.TryRemove(key, out var _);
+				}
+			}
 		}
 	}
+
+
 
 	public bool IsStanceActive(ToggledStanceConfig stance)
 	{
@@ -996,9 +1081,26 @@ public class BuffEffectState
 
 	public int EffectDid { get; set; }
 
+	// Spell/action DID from Effect_SpellDID. Links a hotbar spell to this effect.
+	public uint SpellDid { get; set; }
+
+	public string Name { get; set; }
+
+	public bool IsHarmful { get; set; }
+
+	// Remaining seconds at LastUpdateUtc while HasDurationUpdate is set;
+	// otherwise the original duration (-1 = permanent, no timer).
 	public float Duration { get; set; }
 
+	public float OriginalDuration { get; set; }
+
+	public bool HasDurationUpdate { get; set; }
+
+	public DateTime? ExpirationUtc { get; set; }
+
 	public bool IsPaused { get; set; }
+
+	public bool InfoFilled { get; set; }
 
 	public DateTime ApplicationTimeUtc { get; set; }
 
@@ -1208,6 +1310,42 @@ public struct HudToggleState
 }
 
 // DH5-PORT: ImGui-based HUD (replaces HudOverlayForm / WinForms)
+// Shows a short help text when the mouse stays on a control for a moment.
+internal static class UiHelp
+{
+	private const float TooltipDelaySeconds = 0.8f;
+	private static uint _hoverId;
+	private static double _hoverStart;
+	private static int _hoverFrame = -1;
+
+	internal static void Tooltip(string text)
+	{
+		if (string.IsNullOrEmpty(text))
+		{
+			return;
+		}
+		if (!ImGuiNET.ImGui.IsItemHovered(ImGuiNET.ImGuiHoveredFlags.AllowWhenDisabled))
+		{
+			return;
+		}
+		uint id = ImGuiNET.ImGui.GetItemID();
+		int frame = ImGuiNET.ImGui.GetFrameCount();
+		double now = ImGuiNET.ImGui.GetTime();
+		if (id != _hoverId || frame != _hoverFrame + 1)
+		{
+			_hoverId = id;
+			_hoverStart = now;
+			_hoverFrame = frame;
+			return;
+		}
+		_hoverFrame = frame;
+		if (now - _hoverStart >= (double)TooltipDelaySeconds)
+		{
+			ImGuiNET.ImGui.SetTooltip(text);
+		}
+	}
+}
+
 public class HudImGui
 {
 	private readonly RotationHelperPlugin _plugin;
@@ -1280,6 +1418,7 @@ public class HudImGui
 		ImGuiNET.ImGui.PushStyleColor(ImGuiNET.ImGuiCol.Text, active ? new System.Numerics.Vector4(1f, 1f, 1f, 1f) : new System.Numerics.Vector4(0.72f, 0.72f, 0.72f, 1f));
 		ImGuiNET.ImGui.Button(label);
 		bool clicked = ImGuiNET.ImGui.IsItemClicked();
+		UiHelp.Tooltip(isNukeButton ? "Nuke Mode: switch the live rotation to the Nuke list (for burst fights)." : "Casual Mode: switch the live rotation to the Casual list (normal fights).");
 		System.Numerics.Vector2 min = ImGuiNET.ImGui.GetItemRectMin();
 		System.Numerics.Vector2 max = ImGuiNET.ImGui.GetItemRectMax();
 		ImGuiNET.ImGui.PopStyleColor(4);
@@ -1335,16 +1474,16 @@ public class HudImGui
 
 	private void RenderCooldowns()
 	{
-		var rotationEntries = new System.Collections.Generic.List<RotationAbility>();
+		var rotationEntries = new System.Collections.Generic.List<(RotationAbility Ability, long RemainingMs)>();
 		foreach (RotationAbility item in _plugin.ActiveRotation)
 		{
-			if (item.Autocast && item.CooldownMs > 0)
+			// Only show abilities that are really on cooldown (this ability's own
+			// game timer or its own recast time after a cast). The shared cast
+			// spacing is not a cooldown and must not show here.
+			long remainingCooldownMs = _plugin.GetDisplayCooldownMs(item);
+			if (remainingCooldownMs > 0)
 			{
-				long remainingCooldownMs = _plugin.GetRemainingCooldownMs(item);
-				if (remainingCooldownMs > 0)
-				{
-					rotationEntries.Add(item);
-				}
+				rotationEntries.Add((item, remainingCooldownMs));
 			}
 		}
 		if (rotationEntries.Count == 0)
@@ -1353,10 +1492,12 @@ public class HudImGui
 		}
 		ImGuiNET.ImGui.TextColored(new System.Numerics.Vector4(0.55f, 0.75f, 1f, 1f), "Rotation / Ability Timers");
 		ImGuiNET.ImGui.Separator();
-		foreach (RotationAbility item in rotationEntries)
+		foreach (var entry in rotationEntries)
 		{
-			long remainingCooldownMs = _plugin.GetRemainingCooldownMs(item);
-			float progress = (float)((double)remainingCooldownMs / (double)item.CooldownMs);
+			RotationAbility item = entry.Ability;
+			long remainingCooldownMs = entry.RemainingMs;
+			long totalMs = Math.Max(item.CooldownMs, remainingCooldownMs);
+			float progress = (totalMs > 0) ? (float)((double)remainingCooldownMs / (double)totalMs) : 0f;
 			string countdown = $"{remainingCooldownMs / 1000.0:F1}s";
 			System.Numerics.Vector4 rowBg = new System.Numerics.Vector4(0.05f, 0.10f, 0.20f, 0.6f);
 			System.Numerics.Vector4 barColor = new System.Numerics.Vector4(0.20f, 0.50f, 0.95f, 1f);
@@ -1474,7 +1615,6 @@ public class ImGuiConfigWindow
 
 	private bool _manualCdMode;
 
-	private int _buffSelectedIndex = -1;
 
 	private string _statusMessage = "";
 
@@ -1527,32 +1667,44 @@ public class ImGuiConfigWindow
 			RenderStatus();
 			if (ImGuiNET.ImGui.BeginTabBar("##tabs"))
 			{
-				if (ImGuiNET.ImGui.BeginTabItem("Rotation"))
+				bool tabRotation = ImGuiNET.ImGui.BeginTabItem("Rotation");
+				UiHelp.Tooltip("Your damage rotation lists (Casual and Nuke), target rules and auto-target options.");
+				if (tabRotation)
 				{
 					RenderRotationTab();
 					ImGuiNET.ImGui.EndTabItem();
 				}
-				if (ImGuiNET.ImGui.BeginTabItem("Toggle Buffs"))
+				bool tabToggles = ImGuiNET.ImGui.BeginTabItem("Toggle Buffs");
+				UiHelp.Tooltip("Toggle abilities (like Power Attack) that stay switched on.");
+				if (tabToggles)
 				{
 					RenderToggleTab();
 					ImGuiNET.ImGui.EndTabItem();
 				}
-				if (ImGuiNET.ImGui.BeginTabItem("Buffs"))
+				bool tabBuffs = ImGuiNET.ImGui.BeginTabItem("Buffs");
+				UiHelp.Tooltip("Buffs the plugin casts again for you, with a scope and a timer or automatic mode for each buff.");
+				if (tabBuffs)
 				{
 					RenderBuffsTab();
 					ImGuiNET.ImGui.EndTabItem();
 				}
-				if (ImGuiNET.ImGui.BeginTabItem("Emergency"))
+				bool tabEmergency = ImGuiNET.ImGui.BeginTabItem("Emergency");
+				UiHelp.Tooltip("Heals and other abilities that fire when your health or a party member's health drops below the limit you set.");
+				if (tabEmergency)
 				{
 					RenderEmergencyTab();
 					ImGuiNET.ImGui.EndTabItem();
 				}
-				if (ImGuiNET.ImGui.BeginTabItem("HUD"))
+				bool tabHud = ImGuiNET.ImGui.BeginTabItem("HUD");
+				UiHelp.Tooltip("Settings for the small HUD window in the game.");
+				if (tabHud)
 				{
 					RenderHudTab();
 					ImGuiNET.ImGui.EndTabItem();
 				}
-				if (ImGuiNET.ImGui.BeginTabItem("Settings"))
+				bool tabSettings = ImGuiNET.ImGui.BeginTabItem("Settings");
+				UiHelp.Tooltip("Trigger keys, press delays and profiles.");
+				if (tabSettings)
 				{
 					RenderSettingsTab();
 					ImGuiNET.ImGui.EndTabItem();
@@ -1586,6 +1738,7 @@ public class ImGuiConfigWindow
 			SaveAll();
 			_closeRequested = true;
 		}
+		UiHelp.Tooltip("Save all settings and close this window.");
 		if (!string.IsNullOrEmpty(_statusMessage))
 		{
 			ImGuiNET.ImGui.SameLine();
@@ -1604,6 +1757,7 @@ public class ImGuiConfigWindow
 		ImGuiNET.ImGui.Text("Search:");
 		ImGuiNET.ImGui.SetNextItemWidth(-1f);
 		ImGuiNET.ImGui.InputText("##search", ref _search, 128);
+		UiHelp.Tooltip("Type here to filter the ability list by name.");
 		ImGuiNET.ImGui.Text("Abilities (Ctrl+click multi):");
 		if (ImGuiNET.ImGui.BeginChild("##list", new System.Numerics.Vector2(-1f, height - 130f), ImGuiNET.ImGuiChildFlags.Borders))
 		{
@@ -1634,6 +1788,7 @@ public class ImGuiConfigWindow
 						}
 					}
 					ShowTruncatedTooltip(item.Display, listItemWidth);
+					UiHelp.Tooltip("Click to select this ability. Ctrl+click to select more than one.");
 				}
 			}
 		}
@@ -1643,24 +1798,29 @@ public class ImGuiConfigWindow
 		{
 			AddSelectedAbilities();
 		}
+		UiHelp.Tooltip(_editNukeTab ? "Add the selected abilities to the Nuke rotation list." : "Add the selected abilities to the Casual rotation list.");
 		ImGuiNET.ImGui.SameLine();
 		if (ImGuiNET.ImGui.Button("Add -> Toggle"))
 		{
 			AddToggleSelection();
 		}
+		UiHelp.Tooltip("Add the selected abilities to Toggle Buffs. Toggle Buffs keep a toggle (like Power Attack) switched on.");
 		if (ImGuiNET.ImGui.Button("Add -> Buffs"))
 		{
 			AddBuffSelection();
 		}
+		UiHelp.Tooltip("Add the selected abilities to Buffs. The plugin casts these again on a timer or when the buff is missing.");
 		ImGuiNET.ImGui.SameLine();
 		if (ImGuiNET.ImGui.Button("Add -> Emergency"))
 		{
 			AddEmergencySelection();
 		}
+		UiHelp.Tooltip("Add the selected abilities to Emergency. Emergency abilities fire when health drops below the limit you set.");
 		if (ImGuiNET.ImGui.Button("Scan Hotbar"))
 		{
 			ScanHotbarFromGame();
 		}
+		UiHelp.Tooltip("Read your hotbar again. Use this after you add or move abilities on your hotbar.");
 		ImGuiNET.ImGui.EndChild();
 	}
 
@@ -1692,57 +1852,67 @@ public class ImGuiConfigWindow
 			{
 				SetAllRotationAutocast(true);
 			}
+			UiHelp.Tooltip("Turn on Autocast for every ability in the open rotation list (Casual or Nuke).");
 			ImGuiNET.ImGui.SameLine();
 			if (ImGuiNET.ImGui.Button("Disable All"))
 			{
 				SetAllRotationAutocast(false);
 			}
+			UiHelp.Tooltip("Turn off Autocast for every ability in the open rotation list.");
 			ImGuiNET.ImGui.SameLine();
 			if (ImGuiNET.ImGui.Button("Auto CD"))
 			{
 				_manualCdMode = false;
 			}
+			UiHelp.Tooltip("Cooldown mode: use the cooldown the plugin finds for each ability.");
 			ImGuiNET.ImGui.SameLine();
 			if (ImGuiNET.ImGui.Button("Manual CD"))
 			{
 				_manualCdMode = true;
 			}
+			UiHelp.Tooltip("Cooldown mode: type the cooldown for each ability yourself in the CD(s) column.");
 			bool onTarget = config.AutocastRotationOnTarget;
 			if (ImGuiNET.ImGui.Checkbox("Enemy target only", ref onTarget))
 			{
 				config.AutocastRotationOnTarget = onTarget;
 				_plugin.SaveConfig();
 			}
+			UiHelp.Tooltip("When on, the rotation fires only when an enemy is selected. When off, it also fires with no target.");
 			bool melee = config.MeleeRangeEnabled;
 			if (ImGuiNET.ImGui.Checkbox("Melee range check", ref melee))
 			{
 				config.MeleeRangeEnabled = melee;
 				_plugin.SaveConfig();
 			}
+			UiHelp.Tooltip("When on, the rotation fires only when your target is within melee reach.");
 			bool furthest = config.AutoTargetFurthestEnemy;
 			if (ImGuiNET.ImGui.Checkbox("Auto target furthest", ref furthest))
 			{
 				config.AutoTargetFurthestEnemy = furthest;
 				_plugin.SaveConfig();
 			}
+			UiHelp.Tooltip("When on, the plugin selects the furthest enemy in range for you.");
 			bool closest = config.AutoTargetClosestEnemy;
 			if (ImGuiNET.ImGui.Checkbox("Auto target closest enemy", ref closest))
 			{
 				config.AutoTargetClosestEnemy = closest;
 				_plugin.SaveConfig();
 			}
+			UiHelp.Tooltip("When on, the plugin selects the closest enemy in range for you.");
 			bool preferChamp = config.PreferChampionTargets;
 			if (ImGuiNET.ImGui.Checkbox("Prefer Reaper > champion > caster > normal", ref preferChamp))
 			{
 				config.PreferChampionTargets = preferChamp;
 				_plugin.SaveConfig();
 			}
+			UiHelp.Tooltip("When on, auto target picks the most dangerous enemy first: Reaper, then champion, then caster, then normal.");
 			bool ips = config.ImprovedPreciseShot;
 			if (ImGuiNET.ImGui.Checkbox("Improved Precise Shot", ref ips))
 			{
 				config.ImprovedPreciseShot = ips;
 				_plugin.SaveConfig();
 			}
+			UiHelp.Tooltip("When on, auto target tries to pick an enemy that lines up with more enemies, so Improved Precise Shot hits more of them.");
 			float range = config.AutoTargetMaxRange;
 			ImGuiNET.ImGui.SetNextItemWidth(120f);
 			if (ImGuiNET.ImGui.InputFloat("Max Range", ref range))
@@ -1750,6 +1920,7 @@ public class ImGuiConfigWindow
 				config.AutoTargetMaxRange = Math.Max(0f, range);
 				_plugin.SaveConfig();
 			}
+			UiHelp.Tooltip("Furthest distance (in game units) that auto target looks for enemies.");
 			float cluster = config.ClusterRadius;
 			ImGuiNET.ImGui.SetNextItemWidth(120f);
 			if (ImGuiNET.ImGui.InputFloat("Cluster Radius", ref cluster))
@@ -1757,6 +1928,7 @@ public class ImGuiConfigWindow
 				config.ClusterRadius = cluster;
 				_plugin.SaveConfig();
 			}
+			UiHelp.Tooltip("Radius (in game units) used to group nearby enemies for the Near count.");
 			double? targetDistance = _plugin.GetTargetDistance();
 			ImGuiNET.ImGui.Text($"Target dist: {(targetDistance.HasValue ? $"{targetDistance.Value:F1}" : "--")}");
 			bool nearDebug = config.ShowNearRadiusDebug;
@@ -1765,6 +1937,7 @@ public class ImGuiConfigWindow
 				config.ShowNearRadiusDebug = nearDebug;
 				_plugin.SaveConfig();
 			}
+			UiHelp.Tooltip("Write a log line that explains the Near count for each ability. Use it to fix Near problems.");
 			float nearRadius = config.NearRadiusUnits;
 			ImGuiNET.ImGui.SetNextItemWidth(120f);
 			if (ImGuiNET.ImGui.InputFloat("Near radius (units)", ref nearRadius))
@@ -1772,18 +1945,23 @@ public class ImGuiConfigWindow
 				config.NearRadiusUnits = nearRadius;
 				_plugin.SaveConfig();
 			}
+			UiHelp.Tooltip("Radius (in game units) used to count enemies for the Near column.");
 			ImGuiNET.ImGui.Separator();
 			ImGuiNET.ImGui.Text("Ability Lists");
 			ImGuiNET.ImGui.TextColored(new System.Numerics.Vector4(0.65f, 0.65f, 0.65f, 1f), "Casual is the current Rotation list. Nuke is a second list for burst fights. Switch the live mode with the Nuke Mode / Casual Mode buttons in the HUD.");
 			if (ImGuiNET.ImGui.BeginTabBar("##editmodes"))
 			{
-				if (ImGuiNET.ImGui.BeginTabItem("Casual"))
+				bool casualTab = ImGuiNET.ImGui.BeginTabItem("Casual");
+				UiHelp.Tooltip("Edit the Casual rotation list. This is the normal rotation.");
+				if (casualTab)
 				{
 					_editNukeTab = false;
 					RenderModeList(_plugin.Rotation, _plugin.SaveRotation, "##rottableCasual", "Rotation Abilities (Casual)", _casualUi);
 					ImGuiNET.ImGui.EndTabItem();
 				}
-				if (ImGuiNET.ImGui.BeginTabItem("Nuke"))
+				bool nukeTab = ImGuiNET.ImGui.BeginTabItem("Nuke");
+				UiHelp.Tooltip("Edit the Nuke rotation list. Use it for burst fights.");
+				if (nukeTab)
 				{
 					_editNukeTab = true;
 					RenderModeList(_plugin.NukeRotation, _plugin.SaveNukeRotation, "##rottableNuke", "Rotation Abilities (Nuke)", _nukeUi);
@@ -1805,16 +1983,19 @@ public class ImGuiConfigWindow
 		{
 			RemoveSelectedRotation(list, save, ui);
 		}
+		UiHelp.Tooltip("Remove the selected ability from this list.");
 		ImGuiNET.ImGui.SameLine();
 		if (ImGuiNET.ImGui.Button("Up"))
 		{
 			MoveRotation(list, save, ui, -1);
 		}
+		UiHelp.Tooltip("Move the selected ability up one place in the list.");
 		ImGuiNET.ImGui.SameLine();
 		if (ImGuiNET.ImGui.Button("Down"))
 		{
 			MoveRotation(list, save, ui, 1);
 		}
+		UiHelp.Tooltip("Move the selected ability down one place in the list.");
 		ImGuiNET.ImGui.SameLine();
 		if (ImGuiNET.ImGui.Button("Remove All"))
 		{
@@ -1822,6 +2003,7 @@ public class ImGuiConfigWindow
 			ui.Selected = -1;
 			save();
 		}
+		UiHelp.Tooltip("Remove every ability from this list.");
 	}
 
 	private static bool IsTextTruncated(string text, float availableWidth)
@@ -1855,23 +2037,22 @@ public class ImGuiConfigWindow
 	{
 		int removeAt = -1;
 		bool manualCd = _manualCdMode;
-		if (ImGuiNET.ImGui.BeginTable(tableId, 9,
+		if (ImGuiNET.ImGui.BeginTable(tableId, 8,
 			ImGuiNET.ImGuiTableFlags.Borders |
 			ImGuiNET.ImGuiTableFlags.RowBg |
 			ImGuiNET.ImGuiTableFlags.ScrollY |
-			ImGuiNET.ImGuiTableFlags.ScrollX |
 			ImGuiNET.ImGuiTableFlags.Resizable |
 			ImGuiNET.ImGuiTableFlags.SizingStretchProp,
 			new System.Numerics.Vector2(0f, 260f)))
 		{
-			ImGuiNET.ImGui.TableSetupColumn("Auto", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 46f);
-			ImGuiNET.ImGui.TableSetupColumn("Ability", ImGuiNET.ImGuiTableColumnFlags.WidthStretch, 220f);
-			ImGuiNET.ImGui.TableSetupColumn("CD(s)", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 70f);
-			ImGuiNET.ImGui.TableSetupColumn("Near", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 60f);
-			ImGuiNET.ImGui.TableSetupColumn("HP%", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 60f);
-			ImGuiNET.ImGui.TableSetupColumn("SP%", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 60f);
-			ImGuiNET.ImGui.TableSetupColumn("Champion", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 118f);
-			ImGuiNET.ImGui.TableSetupColumn("", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 26f);
+			ImGuiNET.ImGui.TableSetupColumn("Auto", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 48f);
+			ImGuiNET.ImGui.TableSetupColumn("Ability", ImGuiNET.ImGuiTableColumnFlags.WidthStretch, 1f);
+			ImGuiNET.ImGui.TableSetupColumn("CD(s)", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 74f);
+			ImGuiNET.ImGui.TableSetupColumn("Near", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 64f);
+			ImGuiNET.ImGui.TableSetupColumn("HP%", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 64f);
+			ImGuiNET.ImGui.TableSetupColumn("SP%", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 64f);
+			ImGuiNET.ImGui.TableSetupColumn("Champion", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 134f);
+			ImGuiNET.ImGui.TableSetupColumn("", ImGuiNET.ImGuiTableColumnFlags.WidthFixed, 30f);
 			ImGuiNET.ImGui.TableHeadersRow();
 			for (int i = 0; i < list.Count; i++)
 			{
@@ -1885,6 +2066,7 @@ public class ImGuiConfigWindow
 					ability.Autocast = autocast;
 					save();
 				}
+				UiHelp.Tooltip("Autocast: when on, the rotation uses this ability without a key press.");
 				ImGuiNET.ImGui.TableNextColumn();
 				bool selected = (i == ui.Selected);
 				string abilityName = string.IsNullOrEmpty(ability.Name) ? "(unnamed)" : ability.Name;
@@ -1945,6 +2127,7 @@ public class ImGuiConfigWindow
 						ability.CooldownMs = (long)Math.Max(0.0, cdSec * 1000.0);
 						save();
 					}
+					UiHelp.Tooltip("Cooldown in seconds. Manual CD mode uses this value.");
 				}
 				else
 				{
@@ -1958,6 +2141,7 @@ public class ImGuiConfigWindow
 					ability.MinNearbyEnemies = Math.Max(0, near);
 					save();
 				}
+				UiHelp.Tooltip("Only use this ability when at least this many enemies are close to the target. 0 = no limit.");
 				ImGuiNET.ImGui.TableNextColumn();
 				int hp = ability.TargetHpThreshold;
 				ImGuiNET.ImGui.SetNextItemWidth(-1f);
@@ -1966,6 +2150,7 @@ public class ImGuiConfigWindow
 					ability.TargetHpThreshold = Math.Clamp(hp, 0, 100);
 					save();
 				}
+				UiHelp.Tooltip("Only use this ability when the target's health is at or below this percent. 0 = no limit.");
 				ImGuiNET.ImGui.TableNextColumn();
 				int sp = ability.MinSpThreshold;
 				ImGuiNET.ImGui.SetNextItemWidth(-1f);
@@ -1974,6 +2159,7 @@ public class ImGuiConfigWindow
 					ability.MinSpThreshold = Math.Clamp(sp, 0, 100);
 					save();
 				}
+				UiHelp.Tooltip("Only use this ability when your spell points are at or above this percent. 0 = no limit.");
 				ImGuiNET.ImGui.TableNextColumn();
 				string champFilter = ability.ChampionFilter;
 				if (string.IsNullOrEmpty(champFilter))
@@ -1981,7 +2167,9 @@ public class ImGuiConfigWindow
 					champFilter = "Any";
 				}
 				ImGuiNET.ImGui.SetNextItemWidth(-1f);
-				if (ImGuiNET.ImGui.BeginCombo("##champ", champFilter))
+				bool champOpen = ImGuiNET.ImGui.BeginCombo("##champ", champFilter);
+				UiHelp.Tooltip("Champion filter: Any = no filter, Champions only = use on champions, Skip champions = do not use on champions.");
+				if (champOpen)
 				{
 					if (ImGuiNET.ImGui.Selectable("Any", champFilter == "Any"))
 					{
@@ -2005,6 +2193,7 @@ public class ImGuiConfigWindow
 			{
 				removeAt = i;
 			}
+			UiHelp.Tooltip("Remove this ability from the list.");
 			ImGuiNET.ImGui.PopID();
 		}
 			ImGuiNET.ImGui.EndTable();
@@ -2054,6 +2243,7 @@ public class ImGuiConfigWindow
 			}
 			_plugin.SaveToggleBuffs();
 		}
+		UiHelp.Tooltip("Turn on every toggle in this list.");
 		ImGuiNET.ImGui.SameLine();
 		if (ImGuiNET.ImGui.Button("Disable All"))
 		{
@@ -2063,12 +2253,14 @@ public class ImGuiConfigWindow
 			}
 			_plugin.SaveToggleBuffs();
 		}
+		UiHelp.Tooltip("Turn off every toggle in this list.");
 		ImGuiNET.ImGui.SameLine();
 		if (ImGuiNET.ImGui.Button("Detect All RefDids"))
 		{
 			_plugin.DiscoverTogglePropertyForAll();
 			_plugin.SaveToggleBuffs();
 		}
+		UiHelp.Tooltip("Look up the game property that shows each toggle is on. Do this while the toggle is active in the game.");
 		ImGuiNET.ImGui.Separator();
 		if (ImGuiNET.ImGui.BeginChild("##toglist", new System.Numerics.Vector2(0f, 0f), ImGuiNET.ImGuiChildFlags.Borders))
 		{
@@ -2082,6 +2274,7 @@ public class ImGuiConfigWindow
 					ability.Autocast = autocast;
 					_plugin.SaveToggleBuffs();
 				}
+				UiHelp.Tooltip("Active: when on, the plugin keeps this toggle switched on.");
 				ImGuiNET.ImGui.SameLine();
 				string label = (ability.ToggleStatePropertyDid != 0) ? $"{ability.Name} [0x{ability.ToggleStatePropertyDid:X8}]" : ability.Name;
 				ImGuiNET.ImGui.Text(label);
@@ -2093,16 +2286,19 @@ public class ImGuiConfigWindow
 					ImGuiNET.ImGui.PopID();
 					break;
 				}
+				UiHelp.Tooltip("Remove this toggle from the list.");
 				ImGuiNET.ImGui.SameLine();
 				if (ImGuiNET.ImGui.SmallButton("Up"))
 				{
 					MoveToggleAt(i, -1);
 				}
+				UiHelp.Tooltip("Move this toggle up one place in the list.");
 				ImGuiNET.ImGui.SameLine();
 				if (ImGuiNET.ImGui.SmallButton("Down"))
 				{
 					MoveToggleAt(i, 1);
 				}
+				UiHelp.Tooltip("Move this toggle down one place in the list.");
 				ImGuiNET.ImGui.SameLine();
 				if (ImGuiNET.ImGui.SmallButton("Edit"))
 				{
@@ -2111,6 +2307,7 @@ public class ImGuiConfigWindow
 					_editToggleExpected = ability.ToggleExpectedValue ?? "1";
 					ImGuiNET.ImGui.OpenPopup("##edittoggle");
 				}
+				UiHelp.Tooltip("Change the game property that shows whether this toggle is on.");
 				ImGuiNET.ImGui.PopID();
 			}
 		}
@@ -2124,8 +2321,10 @@ public class ImGuiConfigWindow
 			ImGuiNET.ImGui.Text("Toggle state property");
 			ImGuiNET.ImGui.SetNextItemWidth(220f);
 			ImGuiNET.ImGui.InputText("Property DID (0x...)", ref _editToggleDid, 32);
+			UiHelp.Tooltip("Game property ID that shows the toggle state. The Detect button fills this in for you.");
 			ImGuiNET.ImGui.SetNextItemWidth(220f);
 			ImGuiNET.ImGui.InputText("Expected when active", ref _editToggleExpected, 32);
+			UiHelp.Tooltip("Value of that property when the toggle is on. Most toggles use 1.");
 			if (ImGuiNET.ImGui.Button("OK"))
 			{
 				if (_editToggleIndex >= 0 && _editToggleIndex < _plugin.ToggleBuffs.Count)
@@ -2142,11 +2341,13 @@ public class ImGuiConfigWindow
 				}
 				ImGuiNET.ImGui.CloseCurrentPopup();
 			}
+			UiHelp.Tooltip("Save this toggle property.");
 			ImGuiNET.ImGui.SameLine();
 			if (ImGuiNET.ImGui.Button("Cancel"))
 			{
 				ImGuiNET.ImGui.CloseCurrentPopup();
 			}
+			UiHelp.Tooltip("Close this window without saving.");
 			ImGuiNET.ImGui.EndPopup();
 		}
 	}
@@ -2164,21 +2365,24 @@ public class ImGuiConfigWindow
 			});
 			_plugin.SaveBuffOrder();
 		}
+		UiHelp.Tooltip("Add a blank buff card to the list.");
 		ImGuiNET.ImGui.SameLine();
 		if (ImGuiNET.ImGui.Button("Manual All"))
 		{
 			SetAllBuffAutocast(true);
 		}
+		UiHelp.Tooltip("Set every buff to manual timer mode. The plugin casts each buff again when its timer runs out.");
 		ImGuiNET.ImGui.SameLine();
 		if (ImGuiNET.ImGui.Button("Missing All"))
 		{
 			foreach (RotationAbility item in _plugin.BuffOrder)
 			{
 				item.BuffOnMissing = true;
-				item.Autocast = false;
+				item.Autocast = true;
 			}
 			_plugin.SaveBuffOrder();
 		}
+		UiHelp.Tooltip("Set every buff to automatic mode and turn Active on. The plugin casts each buff when the buff is missing.");
 		ImGuiNET.ImGui.SameLine();
 		if (ImGuiNET.ImGui.Button("Clear All"))
 		{
@@ -2191,18 +2395,21 @@ public class ImGuiConfigWindow
 			}
 			_plugin.SaveBuffOrder();
 		}
+		UiHelp.Tooltip("Turn off every buff and clear the manual timers. The buffs stay in the list.");
 		ImGuiNET.ImGui.SameLine();
 		if (ImGuiNET.ImGui.Button("Remove All"))
 		{
 			_plugin.BuffOrder.Clear();
 			_plugin.SaveBuffOrder();
 		}
+		UiHelp.Tooltip("Remove every buff from the list.");
 		bool wild = config.BuffDisableWilderness;
 		if (ImGuiNET.ImGui.Checkbox("Disable in wilderness", ref wild))
 		{
 			config.BuffDisableWilderness = wild;
 			_plugin.SaveConfig();
 		}
+		UiHelp.Tooltip("When on, the buff rotation does not run in wilderness areas.");
 		ImGuiNET.ImGui.SameLine();
 		bool pub = config.BuffDisablePublic;
 		if (ImGuiNET.ImGui.Checkbox("Disable in public areas", ref pub))
@@ -2210,6 +2417,7 @@ public class ImGuiConfigWindow
 			config.BuffDisablePublic = pub;
 			_plugin.SaveConfig();
 		}
+		UiHelp.Tooltip("When on, the buff rotation does not run in public areas such as towns.");
 		ImGuiNET.ImGui.Separator();
 		if (ImGuiNET.ImGui.BeginChild("##bufflist", new System.Numerics.Vector2(0f, 0f), ImGuiNET.ImGuiChildFlags.Borders))
 		{
@@ -2227,13 +2435,17 @@ public class ImGuiConfigWindow
 					if (ImGuiNET.ImGui.RadioButton("Automatic (cast when missing or expires)", ability.BuffOnMissing))
 					{
 						ability.BuffOnMissing = true;
+						ability.Autocast = true;
 						_plugin.SaveBuffOrder();
 					}
+					UiHelp.Tooltip("Automatic: cast this buff when the effect is missing or ends. This also turns Active on.");
 					if (ImGuiNET.ImGui.RadioButton("Manual Timer", !ability.BuffOnMissing))
 					{
 						ability.BuffOnMissing = false;
+						ability.Autocast = true;
 						_plugin.SaveBuffOrder();
 					}
+					UiHelp.Tooltip("Manual Timer: cast this buff again when the timer you set runs out. This also turns Active on.");
 					int mins = ability.DurationMinutes;
 					ImGuiNET.ImGui.SetNextItemWidth(80f);
 					if (ImGuiNET.ImGui.InputInt("Minutes", ref mins))
@@ -2241,6 +2453,7 @@ public class ImGuiConfigWindow
 						ability.DurationMinutes = Math.Clamp(mins, 0, 60);
 						_plugin.SaveBuffOrder();
 					}
+					UiHelp.Tooltip("Manual timer length in minutes. Used with Manual Timer mode.");
 					ImGuiNET.ImGui.SameLine();
 					int secs = ability.DurationSeconds;
 					ImGuiNET.ImGui.SetNextItemWidth(80f);
@@ -2249,10 +2462,13 @@ public class ImGuiConfigWindow
 						ability.DurationSeconds = Math.Clamp(secs, 0, 59);
 						_plugin.SaveBuffOrder();
 					}
+					UiHelp.Tooltip("Manual timer length in seconds. Used with Manual Timer mode.");
 					string buffScope = ability.BuffScope ?? "Self";
 					string scopeLabel = ((buffScope == "Party") ? "Party only" : ((buffScope == "Both") ? "Self + Party" : "Self only"));
 					ImGuiNET.ImGui.SetNextItemWidth(160f);
-					if (ImGuiNET.ImGui.BeginCombo("Scope", scopeLabel))
+					bool scopeOpen = ImGuiNET.ImGui.BeginCombo("Scope", scopeLabel);
+					UiHelp.Tooltip("Who gets this buff: Self only, Party only (other members), or Self + Party.");
+					if (scopeOpen)
 					{
 						if (ImGuiNET.ImGui.Selectable("Self only", buffScope == "Self"))
 						{
@@ -2281,28 +2497,32 @@ public class ImGuiConfigWindow
 							ability.RequiresTarget = requires;
 							_plugin.SaveBuffOrder();
 						}
+						UiHelp.Tooltip("When on, this self buff is cast only when you have a target selected.");
 					}
 					bool active = ability.Autocast;
 					if (ImGuiNET.ImGui.Checkbox("Active", ref active))
 					{
 						ability.Autocast = active;
-						ability.BuffOnMissing = active && ability.BuffOnMissing;
 						_plugin.SaveBuffOrder();
 					}
+					UiHelp.Tooltip("Active: when on, the plugin casts this buff for you. When off, the plugin never casts this buff.");
 					if (ImGuiNET.ImGui.SmallButton("Remove"))
 					{
 						removeAt = i;
 					}
+					UiHelp.Tooltip("Remove this buff from the list.");
 					ImGuiNET.ImGui.SameLine();
 					if (ImGuiNET.ImGui.SmallButton("Up"))
 					{
 						MoveBuffAt(i, -1);
 					}
+					UiHelp.Tooltip("Move this buff up one place in the cast order.");
 					ImGuiNET.ImGui.SameLine();
 					if (ImGuiNET.ImGui.SmallButton("Down"))
 					{
 						MoveBuffAt(i, 1);
 					}
+					UiHelp.Tooltip("Move this buff down one place in the cast order.");
 				}
 				ImGuiNET.ImGui.PopID();
 			}
@@ -2324,6 +2544,7 @@ public class ImGuiConfigWindow
 			config.EmergencyPartyHeal = partyHeal;
 			_plugin.SaveConfig();
 		}
+		UiHelp.Tooltip("When on, emergency heals can also heal party members.");
 		float healRange = (float)config.HealRange;
 		ImGuiNET.ImGui.SetNextItemWidth(120f);
 		if (ImGuiNET.ImGui.InputFloat("Range (0=off)", ref healRange))
@@ -2331,6 +2552,7 @@ public class ImGuiConfigWindow
 			config.HealRange = healRange;
 			_plugin.SaveConfig();
 		}
+		UiHelp.Tooltip("Max distance (in game units) to reach a party member. 0 turns the party range check off.");
 		ImGuiNET.ImGui.Separator();
 		if (ImGuiNET.ImGui.BeginTable("##emtable", 7,
 			ImGuiNET.ImGuiTableFlags.Borders |
@@ -2362,6 +2584,7 @@ public class ImGuiConfigWindow
 					ability.Autocast = enabled;
 					_plugin.SaveEmergency();
 				}
+				UiHelp.Tooltip("Enabled: when on, this emergency ability can fire.");
 				ImGuiNET.ImGui.TableNextColumn();
 				int selfHp = ((ability.CooldownMs > 0) ? ((int)ability.CooldownMs) : 50);
 				ImGuiNET.ImGui.SetNextItemWidth(-1f);
@@ -2370,6 +2593,7 @@ public class ImGuiConfigWindow
 					ability.CooldownMs = Math.Clamp(selfHp, 1, 100);
 					_plugin.SaveEmergency();
 				}
+				UiHelp.Tooltip("Fire when your health is at or below this percent.");
 				ImGuiNET.ImGui.TableNextColumn();
 				int partyHp = ability.PartyHpThreshold;
 				ImGuiNET.ImGui.SetNextItemWidth(-1f);
@@ -2386,6 +2610,7 @@ public class ImGuiConfigWindow
 					}
 					_plugin.SaveEmergency();
 				}
+				UiHelp.Tooltip("Fire when a party member's health is at or below this percent. 0 = off. Turn on 'Heal party members' first.");
 				if (!config.EmergencyPartyHeal)
 				{
 					ImGuiNET.ImGui.EndDisabled();
@@ -2398,6 +2623,7 @@ public class ImGuiConfigWindow
 					ability.PartyCountThreshold = Math.Max(0, count);
 					_plugin.SaveEmergency();
 				}
+				UiHelp.Tooltip("Fire only when at least this many party members are below the party health limit. 0 = no limit.");
 				ImGuiNET.ImGui.TableNextColumn();
 				string scope = ((ability.HealScope == "Self" || ability.HealScope == "Party") ? ability.HealScope : "Both");
 				if (ImGuiNET.ImGui.SmallButton(scope + "##scope"))
@@ -2405,6 +2631,7 @@ public class ImGuiConfigWindow
 					ability.HealScope = ((scope == "Self") ? "Party" : ((scope == "Party") ? "Both" : "Self"));
 					_plugin.SaveEmergency();
 				}
+				UiHelp.Tooltip("Heal scope: Self = only you, Party = only party members, Both = you and party members. Click to change it.");
 				ImGuiNET.ImGui.TableNextColumn();
 				string emergencyName = string.IsNullOrEmpty(ability.Name) ? "(unnamed)" : ability.Name;
 				float emergencyColWidth = ImGuiNET.ImGui.GetColumnWidth();
@@ -2415,16 +2642,19 @@ public class ImGuiConfigWindow
 				{
 					removeAt = i;
 				}
+				UiHelp.Tooltip("Remove this emergency ability from the list.");
 				ImGuiNET.ImGui.SameLine();
 				if (ImGuiNET.ImGui.SmallButton("Up##em"))
 				{
 					MoveEmergencyItem(i, -1);
 				}
+				UiHelp.Tooltip("Move this emergency ability up one place in the list.");
 				ImGuiNET.ImGui.SameLine();
 				if (ImGuiNET.ImGui.SmallButton("Down##em"))
 				{
 					MoveEmergencyItem(i, 1);
 				}
+				UiHelp.Tooltip("Move this emergency ability down one place in the list.");
 				ImGuiNET.ImGui.PopID();
 			}
 			ImGuiNET.ImGui.EndTable();
@@ -2445,16 +2675,17 @@ public class ImGuiConfigWindow
 			config.HudEnabled = enabled;
 			_plugin.SaveConfig();
 		}
+		UiHelp.Tooltip("Show the small Rotation Helper window in the game.");
 		ImGuiNET.ImGui.Text("Sections");
-		RenderHudCheckbox("Show Target", config.HudShowTarget, delegate(bool v) { config.HudShowTarget = v; });
-		RenderHudCheckbox("Show Cooldowns", config.HudShowCooldowns, delegate(bool v) { config.HudShowCooldowns = v; });
-		RenderHudCheckbox("Show Toggles", config.HudShowToggles, delegate(bool v) { config.HudShowToggles = v; });
-		RenderHudCheckbox("Show Buffs", config.HudShowBuffs, delegate(bool v) { config.HudShowBuffs = v; });
-		RenderHudCheckbox("Show Paused Indicator", config.HudShowPaused, delegate(bool v) { config.HudShowPaused = v; });
-		RenderHudCheckbox("Show Mode Buttons (Nuke / Casual)", config.HudShowModeButtons, delegate(bool v) { config.HudShowModeButtons = v; });
+		RenderHudCheckbox("Show Target", config.HudShowTarget, delegate(bool v) { config.HudShowTarget = v; }, "Show the name and distance of your current target on the HUD.");
+		RenderHudCheckbox("Show Cooldowns", config.HudShowCooldowns, delegate(bool v) { config.HudShowCooldowns = v; }, "Show the cooldown timers of rotation abilities on the HUD.");
+		RenderHudCheckbox("Show Toggles", config.HudShowToggles, delegate(bool v) { config.HudShowToggles = v; }, "Show which toggle abilities are on.");
+		RenderHudCheckbox("Show Buffs", config.HudShowBuffs, delegate(bool v) { config.HudShowBuffs = v; }, "Show your active buffs and their time left on the HUD.");
+		RenderHudCheckbox("Show Paused Indicator", config.HudShowPaused, delegate(bool v) { config.HudShowPaused = v; }, "Show a PAUSED warning on the HUD when the plugin is paused.");
+		RenderHudCheckbox("Show Mode Buttons (Nuke / Casual)", config.HudShowModeButtons, delegate(bool v) { config.HudShowModeButtons = v; }, "Show the Nuke Mode and Casual Mode buttons on the HUD.");
 	}
 
-	private void RenderHudCheckbox(string label, bool value, Action<bool> apply)
+	private void RenderHudCheckbox(string label, bool value, Action<bool> apply, string tip)
 	{
 		bool flag = value;
 		if (ImGuiNET.ImGui.Checkbox(label, ref flag))
@@ -2462,13 +2693,14 @@ public class ImGuiConfigWindow
 			apply(flag);
 			_plugin.SaveConfig();
 		}
+		UiHelp.Tooltip(tip);
 	}
 
 	private void RenderSettingsTab()
 	{
 		RotationConfig config = _plugin._config;
 		ImGuiNET.ImGui.Text("Rotation Trigger");
-		RenderKeyCombo("Trigger Key", config.TriggerKey, false, delegate(int v) { config.TriggerKey = v; });
+		RenderKeyCombo("Trigger Key", config.TriggerKey, false, delegate(int v) { config.TriggerKey = v; }, "Key you hold down to run the rotation.");
 		ImGuiNET.ImGui.SetNextItemWidth(120f);
 		int delay = config.PressDelayMs;
 		if (ImGuiNET.ImGui.InputInt("Between keys (ms)", ref delay))
@@ -2476,9 +2708,10 @@ public class ImGuiConfigWindow
 			config.PressDelayMs = Math.Clamp(delay, 50, 5000);
 			_plugin.SaveConfig();
 		}
-		RenderKeyCombo("Trigger Key 2", config.TriggerKey2, true, delegate(int v) { config.TriggerKey2 = v; });
+		UiHelp.Tooltip("Wait time in milliseconds between two ability key presses.");
+		RenderKeyCombo("Trigger Key 2", config.TriggerKey2, true, delegate(int v) { config.TriggerKey2 = v; }, "Optional second key you can hold down to run the rotation.");
 		ImGuiNET.ImGui.Text("Buff Trigger");
-		RenderKeyCombo("Buff Trigger Key", config.BuffTriggerKey, false, delegate(int v) { config.BuffTriggerKey = v; });
+		RenderKeyCombo("Buff Trigger Key", config.BuffTriggerKey, false, delegate(int v) { config.BuffTriggerKey = v; }, "Key you hold down to run the buff rotation.");
 		ImGuiNET.ImGui.SetNextItemWidth(120f);
 		int buffDelay = config.BuffPressDelayMs;
 		if (ImGuiNET.ImGui.InputInt("Delay (ms)", ref buffDelay))
@@ -2486,13 +2719,15 @@ public class ImGuiConfigWindow
 			config.BuffPressDelayMs = Math.Clamp(buffDelay, 50, 5000);
 			_plugin.SaveConfig();
 		}
-		RenderKeyCombo("Pause Toggle Key", config.PauseToggleKey, true, delegate(int v) { config.PauseToggleKey = v; });
+		UiHelp.Tooltip("Wait time in milliseconds between two buff key presses.");
+		RenderKeyCombo("Pause Toggle Key", config.PauseToggleKey, true, delegate(int v) { config.PauseToggleKey = v; }, "Key that turns the plugin on and off (pause).");
 		bool autoAttack = config.AutoAttackEnabled;
 		if (ImGuiNET.ImGui.Checkbox("Auto Attack (toggle on if not active)", ref autoAttack))
 		{
 			config.AutoAttackEnabled = autoAttack;
 			_plugin.SaveConfig();
 		}
+		UiHelp.Tooltip("When on, the plugin turns on the game's auto attack when it is off.");
 		ImGuiNET.ImGui.Separator();
 		ImGuiNET.ImGui.Text("Profile");
 		if (ImGuiNET.ImGui.Button("Save Profile"))
@@ -2500,17 +2735,20 @@ public class ImGuiConfigWindow
 			_plugin.SaveProfileSnapshot();
 			_statusMessage = "Profile saved for '" + _plugin.GetCharacterName() + "'";
 		}
+		UiHelp.Tooltip("Save this character's rotation and settings as they are now.");
 		ImGuiNET.ImGui.SameLine();
 		if (ImGuiNET.ImGui.Button("Revert to Saved"))
 		{
 			_statusMessage = _plugin.LoadProfileSnapshot() ? "Reverted to last saved profile" : "No saved snapshot to revert to";
 		}
+		UiHelp.Tooltip("Go back to the last saved profile for this character.");
 		ImGuiNET.ImGui.SameLine();
 		if (ImGuiNET.ImGui.Button("Reload Profile"))
 		{
 			ReloadProfile();
 			_statusMessage = "Profile reloaded";
 		}
+		UiHelp.Tooltip("Load this character's profile from disk again.");
 		ImGuiNET.ImGui.SameLine();
 		if (ImGuiNET.ImGui.Button("Dump Properties"))
 		{
@@ -2525,9 +2763,12 @@ public class ImGuiConfigWindow
 				_statusMessage = "Dump failed: " + ex.Message;
 			}
 		}
+		UiHelp.Tooltip("Write your character's game properties to a text file. Use it to help fix problems.");
 		RefreshLoadProfiles();
 		ImGuiNET.ImGui.SetNextItemWidth(240f);
-		if (ImGuiNET.ImGui.BeginCombo("Load Profile", string.IsNullOrEmpty(_loadProfileSelection) ? "(select)" : _loadProfileSelection))
+		bool loadOpen = ImGuiNET.ImGui.BeginCombo("Load Profile", string.IsNullOrEmpty(_loadProfileSelection) ? "(select)" : _loadProfileSelection);
+		UiHelp.Tooltip("Pick a saved profile (another character) to load.");
+		if (loadOpen)
 		{
 			foreach (string profile in _loadProfiles)
 			{
@@ -2543,13 +2784,16 @@ public class ImGuiConfigWindow
 		{
 			LoadSelectedProfile();
 		}
+		UiHelp.Tooltip("Load the profile you picked.");
 	}
 
-	private void RenderKeyCombo(string label, int vk, bool allowNone, Action<int> apply)
+	private void RenderKeyCombo(string label, int vk, bool allowNone, Action<int> apply, string tip)
 	{
 		string current = KeyNameForVk(vk);
 		ImGuiNET.ImGui.SetNextItemWidth(160f);
-		if (ImGuiNET.ImGui.BeginCombo(label, current))
+		bool open = ImGuiNET.ImGui.BeginCombo(label, current);
+		UiHelp.Tooltip(tip);
+		if (open)
 		{
 			if (allowNone && ImGuiNET.ImGui.Selectable("None", vk == 0))
 			{
@@ -2952,6 +3196,9 @@ public class ImGuiConfigWindow
 			RotationAbility ability = BuildAbilityFromHotbar(hotbar);
 			_plugin.EnrichFromApi(ability);
 			_plugin.DiscoverToggleProperty(ability);
+			// A new buff starts Active in automatic mode, so it works at once.
+			ability.Autocast = true;
+			ability.BuffOnMissing = true;
 			_plugin.BuffOrder.Add(ability);
 		}
 		_plugin.SaveBuffOrder();
@@ -3009,7 +3256,6 @@ public class ImGuiConfigWindow
 		string text = KeyOptions[num];
 		RotationAbility rotationAbility = new RotationAbility();
 		rotationAbility.Name = hotbar.Name;
-		rotationAbility.Category = "Hotbar";
 		rotationAbility.VirtualKey = VkForKeyName(text);
 		rotationAbility.KeyLabel = text;
 		rotationAbility.CooldownMs = hotbar.CooldownMs;
@@ -3058,60 +3304,6 @@ public class ImGuiConfigWindow
 		}
 		}
 
-		private void AutoDiscoverSpells()
-		{
-			try
-			{
-				List<HotbarAbility> scanned = _plugin.ScanHotbar();
-				if (scanned == null || scanned.Count == 0)
-				{
-					_statusMessage = "No hotbar spells found";
-					return;
-				}
-				List<RotationAbility> target = _editNukeTab ? _plugin.NukeRotation : _plugin.Rotation;
-				HashSet<uint> existingDids = new HashSet<uint>();
-				HashSet<string> existingNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-				foreach (RotationAbility ra in target)
-				{
-					if (ra.ReferenceDid.HasValue && ra.ReferenceDid.Value != 0) existingDids.Add(ra.ReferenceDid.Value);
-					if (!string.IsNullOrEmpty(ra.Name)) existingNames.Add(ra.Name);
-				}
-				int added = 0;
-				foreach (HotbarAbility hb in scanned)
-				{
-					if (hb == null || hb.ReferenceDid == 0) continue;
-					if (existingDids.Contains(hb.ReferenceDid)) continue;
-					if (!string.IsNullOrEmpty(hb.Name) && existingNames.Contains(hb.Name)) continue;
-					RotationAbility ability = BuildAbilityFromHotbar(hb);
-					_plugin.EnrichFromApi(ability);
-					ability.Autocast = false;
-					target.Add(ability);
-					existingDids.Add(hb.ReferenceDid);
-					if (!string.IsNullOrEmpty(hb.Name)) existingNames.Add(hb.Name);
-					added++;
-				}
-				if (added > 0)
-				{
-					if (_editNukeTab)
-					{
-						_plugin.SaveNukeRotation();
-					}
-					else
-					{
-						_plugin.SaveRotation();
-					}
-					_statusMessage = $"Auto-added {added} spell(s)";
-				}
-				else
-				{
-					_statusMessage = "No new spells to add";
-				}
-			}
-			catch (Exception ex)
-			{
-				_statusMessage = "Auto-add failed: " + ex.Message;
-			}
-		}
 
 		private static void FillCooldownFromScan(RotationAbility ability, List<HotbarAbility> results)
 	{
@@ -3159,7 +3351,6 @@ public class RotationAbility
 
 	public string Name { get; set; }
 
-	public string Category { get; set; }
 
 	public int VirtualKey { get; set; }
 
@@ -3183,6 +3374,12 @@ public class RotationAbility
 
 	public DateTime LastFired { get; set; } = DateTime.MinValue;
 
+	// Time of the last cast the game actually accepted (hotbar use event or
+	// a landed-press check). A press that the game swallowed does not update
+	// this, so the HUD cooldown can tell a real cast from a wasted press.
+	[JsonIgnore]
+	public DateTime LastConfirmedCastUtc { get; set; } = DateTime.MinValue;
+
 	public uint CooldownTimerDid1 { get; set; }
 
 	public uint CooldownTimerDid2 { get; set; }
@@ -3203,7 +3400,6 @@ public class RotationAbility
 
 	public bool RequiresTarget { get; set; } = false;
 
-	public string TargetType { get; set; } = "Myself";
 
 	// Buff scope: "Self", "Party" (other party members only) or "Both".
 	public string BuffScope { get; set; } = "Self";
@@ -3216,13 +3412,11 @@ public class RotationAbility
 
 	public int MinSpThreshold { get; set; } = 0;
 
-	public int Priority { get; set; } = 0;
 
 	public uint RequiredBuffDid { get; set; }
 
 	public uint RequiredDebuffOnTargetDid { get; set; }
 
-	public uint RequiredEnhancementDid { get; set; }
 
 	/// <summary>
 	/// Whether this ability may be used when the current target is a champion.
@@ -3240,7 +3434,6 @@ public class RotationConfig
 
 	public int BuffTriggerKey { get; set; } = 0;
 
-	public int StopKey { get; set; } = 27;
 
 	public int PressDelayMs { get; set; } = 200;
 
@@ -3272,7 +3465,7 @@ public class RotationConfig
 
 	public bool AutoAttackEnabled { get; set; } = false;
 
-	public int AutoAttackCheckIntervalMs { get; set; } = 2000;
+
 
 	public bool HudEnabled { get; set; } = false;
 
@@ -3321,7 +3514,6 @@ public class RotationConfig
 
 	public int AoeThreshold { get; set; } = 2;
 
-	public bool DamageMeterEnabled { get; set; } = false;
 
 	// Diagnostic: draws the Near-count radius ring and counted-enemy markers
 	// in the 3D world. Off by default; purely visual, changes no behaviour.
@@ -3331,7 +3523,6 @@ public class RotationConfig
 	// counting enemies. 6u is about the reach of an AoE; tunable.
 	// Obsolete: press spacing is no longer user-configurable. Kept only so old
 	// saved settings files still load cleanly.
-	public int CastSpacingMs { get; set; } = 0;
 
 	public float NearRadiusUnits { get; set; } = 6f;
 
@@ -3339,13 +3530,9 @@ public List<uint> EnabledZoneDids { get; set; } = new List<uint>();
 
 	public string CharacterName { get; set; } = null;
 
-	public int FormX { get; set; } = -1;
 
-	public int FormY { get; set; } = -1;
 
-	public int FormWidth { get; set; } = 0;
 
-	public int FormHeight { get; set; } = 0;
 
 	public static RotationConfig Load(string path)
 	{
@@ -3636,7 +3823,6 @@ catch { }
 		Terminate();
 	}
 
-	internal const int VK_BOTH_MOUSE = 1073741823;
 
 	internal static readonly string AppDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RotationHelper");
 
@@ -3705,6 +3891,7 @@ catch { }
 	private DateTime _lastCooldownStaleLogTime = DateTime.MinValue;
 	private DateTime _lastPartyHealScanLogTime = DateTime.MinValue;
 	private DateTime _lastNoTargetLogTime = DateTime.MinValue;
+	private DateTime _lastNonCombatHoldLogTime = DateTime.MinValue;
 	private DateTime _lastAutoTargetDiagLogTime = DateTime.MinValue;
 	private DateTime _lastChampionFilterLogTime = DateTime.MinValue;
 	private DateTime _lastTargetHpLogTime = DateTime.MinValue;
@@ -3842,8 +4029,6 @@ catch { }
 	// came. As soon as either moves, the target is checked again (the map
 	// check decides, and a cast can confirm). The cap is only a safety net.
 	private readonly Dictionary<ulong, (DateTime Until, Vector3 PlayerPos, Vector3 TargetPos)> _alertHoldBlocked = new Dictionary<ulong, (DateTime, Vector3, Vector3)>();
-	private const double AlertHoldSeconds = 12.0;
-	private const float AlertHoldMoveDistance = 2.0f;
 	private const float AlertHoldTargetMove = 3.0f;
 	private DateTime _lastBlockedTargetLogUtc = DateTime.MinValue;
 	private const int TargetBlockDropThreshold = 2;
@@ -3872,12 +4057,23 @@ catch { }
 	private DateTime _outcomeAtUtc = DateTime.MinValue;
 	private int _outcomeSeq = -1;
 	private bool _outcomeSettled = true;
+	// HUD cast confirmation. Recent presses are kept so a slow cast cannot lose
+	// its match when the next ability is pressed first.
+	private sealed class PendingCastPress
+	{
+		public RotationAbility Ability;
+		public DateTime Utc;
+		public long SeenLastDid;
+	}
+
+	private readonly List<PendingCastPress> _castPresses = new List<PendingCastPress>();
+	private readonly object _castPressLock = new object();
+	private long _lastSeenActionDid = 0L;
 	private DateTime _lastDoorDumpTime = DateTime.MinValue;
 	private readonly Dictionary<ulong, DateTime> _doorDumpTimes = new Dictionary<ulong, DateTime>();
 	private readonly object _blockedTargetLock = new object();
 	// AI_WaitingForEntrance (0x10000882): set while a monster's AI is waiting
 	// for the player to enter its area (for example behind a closed door).
-	private static readonly uint AiWaitingForEntranceDid = 268437634u;
 
 	// Learned per-ability cooldown state, read straight from the ability's own
 	// timer property. See AbilityTimerSaysCooling.
@@ -3888,7 +4084,6 @@ catch { }
 	}
 
 	private readonly System.Collections.Generic.Dictionary<uint, AbilityTimerState> _abilityTimerStates = new System.Collections.Generic.Dictionary<uint, AbilityTimerState>();
-	private DateTime _lastHotbarUsageLogUtc = DateTime.MinValue;
 
 	private DateTime _lastCharacterCheckTime = DateTime.MinValue;
 
@@ -4125,6 +4320,51 @@ catch { }
 		return result;
 	}
 
+	// World objects that are not enemies: breakables (boxes, barrels),
+	// quest pickups (collectables, crests), sockets, chests, doors, traps,
+	// levers and similar. The rotation must not fire on them.
+	private static bool IsNonCombatObjectType(IEntity entity)
+	{
+		uint? weenieType = entity?.WeeniePropertyCollection?.GetEnumProperty(287u)?.UInt32Value;
+		if (!weenieType.HasValue)
+		{
+			return false;
+		}
+		switch ((WeenieType)weenieType.Value)
+		{
+		case WeenieType.Breakable:
+		case WeenieType.Collectable:
+		case WeenieType.Chest:
+		case WeenieType.Door:
+		case WeenieType.Trap:
+		case WeenieType.ControlBox:
+		case WeenieType.WorldPropertyBox:
+		case WeenieType.Enigma:
+		case WeenieType.Activator:
+		case WeenieType.Waypoint:
+		case WeenieType.Restpoint:
+		case WeenieType.Henchman:
+		case WeenieType.Mount:
+		case WeenieType.CosmeticPet:
+		case WeenieType.PuzzlePiece:
+		case WeenieType.Text:
+		case WeenieType.EldritchDevice:
+		case WeenieType.BagOfSingletons:
+		case WeenieType.GeneratorController:
+		case WeenieType.Key:
+		case WeenieType.Gem:
+		case WeenieType.SoulGem:
+		case WeenieType.OnceADayItem:
+		case WeenieType.MusicSheet:
+		case WeenieType.Contract:
+		case WeenieType.Ingredient:
+		case WeenieType.Component:
+		case WeenieType.Tool:
+			return true;
+		}
+		return false;
+	}
+
 	private bool IsHostileOrBreakable(IGameDataProvider gdp)
 	{
 		IEntity selectedObject = _selectedObject;
@@ -4150,6 +4390,12 @@ catch { }
 		{
 			return false;
 		}
+		// Breakables and quest objects are never rotation targets, even when
+		// they publish an attackable flag.
+		if (IsNonCombatObjectType(selectedObject))
+		{
+			return false;
+		}
 		if (ReadPropertyBool(selectedObject.GetProperty(268437503u)) == true)
 		{
 			return true;
@@ -4170,10 +4416,6 @@ catch { }
 			}
 		}
 		uint? num = selectedObject.WeeniePropertyCollection?.GetEnumProperty(287u)?.UInt32Value;
-		if (num == 1245313)
-		{
-			return true;
-		}
 		if (num.HasValue)
 		{
 			switch ((WeenieType)num.Value)
@@ -4207,29 +4449,6 @@ catch { }
 		return true;
 	}
 
-	internal bool HasEnhancement(uint did)
-	{
-		try
-		{
-			var trees = _gameDataProvider?.Enhancements;
-			if (trees != null)
-				foreach (var t in trees)
-					if (t.SelectedEnhancements.Contains(did))
-						return true;
-			var dests = _gameDataProvider?.DestinyTrees;
-			if (dests != null)
-				foreach (var d in dests)
-					if (d.SelectedEnhancements.Contains(did))
-						return true;
-			var reaps = _gameDataProvider?.ReaperTrees;
-			if (reaps != null)
-				foreach (var r in reaps)
-					if (r.SelectedEnhancements.Contains(did))
-						return true;
-		}
-		catch { }
-		return false;
-	}
 
 	internal void EnrichFromApi(RotationAbility ability)
 	{
@@ -4289,74 +4508,6 @@ catch { }
 		}
 	}
 
-	internal async Task EnrichAbilityFromDatApiAsync(RotationAbility ability)
-	{
-		if (string.IsNullOrEmpty(ability.Name))
-			return;
-		try
-		{
-			SearchResult match = await GameCache.SearchBestMatchAsync(ability.Name).ConfigureAwait(false);
-			if (match == null || match.Id <= 0)
-			{
-				Log($"DatAPI: no match for [{ability.Name}]");
-				return;
-			}
-			uint did = (uint)match.Id;
-			if (!ability.ReferenceDid.HasValue || ability.ReferenceDid.Value == 0)
-			{
-				ability.ReferenceDid = did;
-				ability.InvokeBar = null;
-				ability.InvokeSlot = null;
-				Log($"DatAPI: set ReferenceDid 0x{did:X8} for [{ability.Name}]");
-			}
-			HttpResponseMessage resp = await new HttpClient { BaseAddress = new Uri(DatApiBase), Timeout = TimeSpan.FromSeconds(3) }.GetAsync($"/DbProperties/0x{did:X8}").ConfigureAwait(false);
-			if (!resp.IsSuccessStatusCode)
-				return;
-			using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync().ConfigureAwait(false));
-			if (!doc.RootElement.TryGetProperty("properties", out var props) || props.ValueKind != JsonValueKind.Object)
-				return;
-			double? cooldown = null;
-			List<double> cooldownCandidates = new List<double>();
-			foreach (var kv in props.EnumerateObject())
-			{
-				uint propId;
-				if (!uint.TryParse(kv.Name, System.Globalization.NumberStyles.HexNumber, null, out propId))
-					continue;
-				if (propId == 268443083u || propId == 268443084u || propId == 268443085u)
-				{
-					if (kv.Value.TryGetProperty("floatValue", out var fv) && fv.ValueKind == JsonValueKind.Number && fv.TryGetDouble(out var cd) && cd > 0)
-						cooldownCandidates.Add(cd);
-				}
-				else if (propId == 268442188u)
-				{
-					if (kv.Value.TryGetProperty("values", out var targets) && targets.ValueKind == JsonValueKind.Array)
-					{
-						List<string> types = new List<string>();
-						foreach (var t in targets.EnumerateArray())
-						{
-							if (t.TryGetProperty("value", out var tv) && tv.ValueKind == JsonValueKind.String)
-								types.Add(tv.GetString());
-						}
-						if (types.Count > 0)
-							ability.TargetType = string.Join(",", types);
-					}
-				}
-			}
-			if (cooldownCandidates.Count > 0)
-			{
-				cooldown = cooldownCandidates.Max();
-				if (cooldown.Value > 0.0 && ability.CooldownMs <= 0)
-				{
-					ability.CooldownMs = (long)(cooldown.Value * 1000.0);
-					Log($"DatAPI: set cooldown [{ability.Name}] = {cooldown.Value}s");
-				}
-			}
-		}
-		catch (Exception ex)
-		{
-			Log($"DatAPI enrichment error for [{ability.Name}]: {ex.Message}");
-		}
-	}
 
 	internal void DiscoverToggleProperty(RotationAbility ability)
 	{
@@ -4517,14 +4668,6 @@ catch { }
 		}
 	}
 
-	internal void DetectAllToggleReferenceDids()
-	{
-		foreach (RotationAbility toggleBuff in ToggleBuffs)
-		{
-			DetectToggleReferenceDid(toggleBuff);
-		}
-		SaveToggleBuffs();
-	}
 
 	internal void DiscoverTogglePropertyForAll()
 	{
@@ -4649,10 +4792,36 @@ catch { }
 		LoadEmergency();
 		LoadToggleBuffs();
 		ReloadToggleBuffStatesFromConfig();
-		BuffManager = new BuffManager(_gameDataProvider, _eventProvider, _pluginFolder, Log, GameCache);
+		BuffManager = new BuffManager(_gameDataProvider, _eventProvider, _pluginFolder, BuffLog, GameCache);
 		BuffManager.Initialize();
 		BuffManager.DisableInPublicAreas = _config.BuffDisablePublic;
 		BuffManager.EnabledZoneDids = _config.EnabledZoneDids;
+		try
+		{
+			_eventProvider.Party.OnMemberLeft.AddHandler(delegate(ulong memberId, string memberName)
+			{
+				lock (_lock)
+				{
+					string marker = "|" + memberId + "|";
+					foreach (string key in _lastPartyBuffTime.Keys.Where((string k) => k.Contains(marker)).ToList())
+					{
+						_lastPartyBuffTime.Remove(key);
+					}
+					if (_pendingBuffTargetId == memberId)
+					{
+						_pendingBuffTargetId = null;
+						_pendingBuffAbility = null;
+						_pendingBuffRevertId = null;
+					}
+				}
+				BuffLog($"PARTY MEMBER LEFT [{memberName}] id={memberId} — cleared buff timers");
+				return Task.CompletedTask;
+			});
+		}
+		catch (Exception ex)
+		{
+			Log("OnMemberLeft subscribe failed: " + ex.Message);
+		}
 		_pollTimer = new System.Threading.Timer(delegate
 		{
 			PollTrigger();
@@ -4679,6 +4848,7 @@ catch { }
 						if (item.ReferenceDid.GetValueOrDefault() == referenceDid)
 						{
 							item.LastFired = DateTime.UtcNow;
+							item.LastConfirmedCastUtc = DateTime.UtcNow;
 							break;
 						}
 					}
@@ -4733,6 +4903,7 @@ catch { }
 							if (confirmed.InvokeBar.HasValue && confirmed.InvokeSlot.HasValue && confirmed.InvokeBar.Value == usedSlot.Bar && confirmed.InvokeSlot.Value == usedSlot.Slot)
 							{
 								confirmed.LastFired = DateTime.UtcNow;
+								confirmed.LastConfirmedCastUtc = DateTime.UtcNow;
 								break;
 							}
 						}
@@ -4806,16 +4977,6 @@ catch { }
 		catch (Exception ex) { Log("OnAddAlert subscribe failed: " + ex.Message); }
 	}
 
-	internal void TogglePause()
-	{
-		_paused = !_paused;
-		Log("PAUSE TOGGLED: " + (_paused ? "ON" : "OFF"));
-		if (_paused)
-		{
-			StopRotation();
-			StopBuffRotation();
-		}
-	}
 
 	private void Shutdown()
 	{
@@ -4941,8 +5102,16 @@ catch { }
 					Log("ROTATION: trigger released, exiting");
 					break;
 				}
-				if ((_config?.AutocastRotationOnTarget ?? false) && _gameDataProvider != null && !IsHostileOrBreakable(_gameDataProvider))
+				// Breakables (boxes) and quest items (crests, collectables) must
+				// not start the rotation, even when the trigger is held on them.
+				if (_gameDataProvider != null && _selectedObject != null && !IsHostileOrBreakable(_gameDataProvider))
 				{
+					if ((DateTime.UtcNow - _lastNonCombatHoldLogTime).TotalSeconds >= 2.0)
+					{
+						_lastNonCombatHoldLogTime = DateTime.UtcNow;
+						uint? heldWt = _selectedObject.WeeniePropertyCollection?.GetEnumProperty(287u)?.UInt32Value;
+						Log($"ROTATION HELD [{_selectedObject.Name ?? "?"}] is not an enemy (weenie=0x{heldWt.GetValueOrDefault():X})");
+					}
 					_rotationIndex = 0;
 					Task.Delay(100, token).Wait(token);
 					continue;
@@ -5141,6 +5310,12 @@ catch { }
 				{
 					RotationAbility rotationAbility = list[i];
 					Log($"BUFF check index={i}/{list.Count} name={rotationAbility.Name} cmd={rotationAbility.CommandValue} cd={rotationAbility.CooldownMs}ms");
+					// Only buffs with Active on may fire. BuffOnMissing only picks the
+					// mode (automatic or manual timer); it does not enable a buff.
+					if (!rotationAbility.Autocast || !rotationAbility.ReferenceDid.HasValue || rotationAbility.ReferenceDid == 0)
+					{
+						continue;
+					}
 					if (!IsOnCooldown(rotationAbility))
 					{
 						if (!FireAbility(rotationAbility, skipCooldown: true))
@@ -5383,6 +5558,7 @@ catch { }
 				_adaptivePressGapMs = RotationPressGapMs;
 			}
 			Log($"PRESS LANDED {pending.Name} (cooldown now {remaining:F1}s, gap {_adaptivePressGapMs:F0}ms)");
+			pending.LastConfirmedCastUtc = utcNow;
 			NoteLandedPressOnTarget(_pendingPressTargetId, _pendingPressTargetName, utcNow);
 			_pendingPressAbility = null;
 			return;
@@ -5445,10 +5621,150 @@ catch { }
 	// (failed) or 1 (interrupted) when the action was refused, for example a
 	// shot into a hill, even when the ability still went on cooldown and no
 	// message appeared. A failed result skips that target for a few seconds.
+	// Action_Agent_m_didLastAction: the DID of the last action the character
+	// really performed. A spell this character cast shows up here.
+	private const uint ActionLastDid = 268446117u;
+
+	private void NotePressForCastConfirmation(RotationAbility ability)
+	{
+		if (ability == null)
+		{
+			return;
+		}
+		lock (_castPressLock)
+		{
+			_castPresses.Add(new PendingCastPress { Ability = ability, Utc = DateTime.UtcNow, SeenLastDid = _lastSeenActionDid });
+			if (_castPresses.Count > 8)
+			{
+				_castPresses.RemoveAt(0);
+			}
+		}
+	}
+
+	private RotationAbility FindAbilityByActionDid(long did)
+	{
+		try
+		{
+			uint want = (uint)did;
+			uint wantCanon = CanonicalDid(want);
+			foreach (RotationAbility ability in Rotation.Concat(NukeRotation).Concat(BuffOrder).Concat(Emergency).Concat(ToggleBuffs))
+			{
+				if (ability == null || !ability.ReferenceDid.HasValue || ability.ReferenceDid.Value == 0)
+				{
+					continue;
+				}
+				uint refDid = ability.ReferenceDid.Value;
+				if (refDid == want || CanonicalDid(refDid) == wantCanon)
+				{
+					return ability;
+				}
+			}
+		}
+		catch
+		{
+		}
+		return null;
+	}
+
+	// Matches an action DID the game reported to a recent press and confirms it.
+	// A stolen spell (SLA) shows the DID of the spell it copies, so when no press
+	// matches the DID directly, a recent press whose name contains the matched
+	// ability name counts (for example "Stolen Spell - Magic Missile").
+	private bool TryConfirmActionDid(long actionDid, DateTime utcNow)
+	{
+		if (actionDid == 0)
+		{
+			return false;
+		}
+		lock (_castPressLock)
+		{
+			for (int i = _castPresses.Count - 1; i >= 0; i--)
+			{
+				PendingCastPress press = _castPresses[i];
+				if ((utcNow - press.Utc).TotalSeconds > 2.0 || press.Ability == null)
+				{
+					continue;
+				}
+				if (press.Ability.ReferenceDid.HasValue && press.Ability.ReferenceDid.Value != 0)
+				{
+					uint want = press.Ability.ReferenceDid.Value;
+					uint wantCanon = CanonicalDid(want);
+					if (actionDid == want || actionDid == wantCanon)
+					{
+						ConfirmCastPress(i, utcNow);
+						return true;
+					}
+				}
+			}
+			RotationAbility named = FindAbilityByActionDid(actionDid);
+			if (named != null && !string.IsNullOrEmpty(named.Name))
+			{
+				for (int j = _castPresses.Count - 1; j >= 0; j--)
+				{
+					PendingCastPress press2 = _castPresses[j];
+					if ((utcNow - press2.Utc).TotalSeconds > 2.0 || press2.Ability == null || press2.Ability == named)
+					{
+						continue;
+					}
+					string name = press2.Ability.Name;
+					if (!string.IsNullOrEmpty(name) && name.IndexOf(named.Name, StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						ConfirmCastPress(j, utcNow);
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	private void ConfirmCastPress(int index, DateTime utcNow)
+	{
+		PendingCastPress press = _castPresses[index];
+		press.Ability.LastConfirmedCastUtc = utcNow;
+		Log($"CAST LANDED {press.Ability.Name} (game action seen)");
+		_castPresses.RemoveAt(index);
+	}
+
+	// Confirms a press for the HUD cooldown only when the game shows that action
+	// was really performed. Any press from the last 2 seconds can match, so a
+	// slow cast does not lose its match when the next ability is pressed first.
+	private void CheckPressCastConfirmation(DateTime utcNow)
+	{
+		try
+		{
+			IEntity self = _currentEntity;
+			if (self == null)
+			{
+				return;
+			}
+			// Only a NEW action counts as a cast. The current-action value stays set
+			// after a cast ends, so reading it without a change would confirm every
+			// press, even presses the game refuses.
+			long? last = ReadPropertyLong(self.GetProperty(ActionLastDid));
+			long lastVal = last.GetValueOrDefault();
+			if (lastVal != 0L && lastVal != _lastSeenActionDid)
+			{
+				_lastSeenActionDid = lastVal;
+				RotationAbility named = FindAbilityByActionDid(lastVal);
+				Log(named != null ? $"ACTION 0x{lastVal:X8} = [{named.Name}]" : $"ACTION 0x{lastVal:X8} = unknown action");
+				TryConfirmActionDid(lastVal, utcNow);
+			}
+			lock (_castPressLock)
+			{
+				_castPresses.RemoveAll((PendingCastPress p) => (utcNow - p.Utc).TotalSeconds > 2.0);
+			}
+		}
+		catch
+		{
+		}
+	}
+
 	private void PollActionOutcome(DateTime utcNow)
 	{
 		try
 		{
+			CheckPressCastConfirmation(utcNow);
 			if (_outcomeSettled || _outcomeAtUtc == DateTime.MinValue)
 			{
 				return;
@@ -5534,32 +5850,6 @@ catch { }
 		}
 	}
 
-	private void RecordDroppedPressTarget(DateTime utcNow)
-	{
-		ulong targetId = _pendingPressTargetId;
-		if (targetId == 0UL)
-		{
-			return;
-		}
-		lock (_blockedTargetLock)
-		{
-			int count = 1;
-			if (_targetDropCount.TryGetValue(targetId, out int prev)
-				&& _targetDropLastUtc.TryGetValue(targetId, out DateTime last)
-				&& (utcNow - last).TotalSeconds <= 5.0)
-			{
-				count = prev + 1;
-			}
-			_targetDropCount[targetId] = count;
-			_targetDropLastUtc[targetId] = utcNow;
-			if (count >= TargetBlockDropThreshold)
-			{
-				_blockedTargetUntilUtc[targetId] = utcNow.AddSeconds(TargetBlockSeconds);
-				_targetDropCount[targetId] = 0;
-											Log($"TARGET BLOCKED [{_pendingPressTargetName}] id={targetId} — {count} casts refused in a row (door/wall/range), skipping it for {TargetBlockSeconds:F0}s");
-			}
-		}
-	}
 
 	private IEntity FindEntityById(ulong instanceId)
 	{
@@ -5712,38 +6002,7 @@ catch { }
 		return true;
 	}
 
-	private bool IsPlayerNear(Vector3 worldPos, float maxDistance)
-	{
-		try
-		{
-			Vector3? selfPos = GetEntityWorldPosition(_currentEntity);
-			if (selfPos.HasValue)
-			{
-				return Distance(selfPos.Value, worldPos) <= maxDistance;
-			}
-		}
-		catch
-		{
-		}
-		return false;
-	}
 
-	private bool IsWaitingForEntrance(IEntity entity)
-	{
-		try
-		{
-			if (entity == null)
-			{
-				return false;
-			}
-			long? raw = ReadPropertyLong(entity.GetProperty(AiWaitingForEntranceDid));
-			return raw.HasValue && raw.Value > 0L;
-		}
-		catch
-		{
-			return false;
-		}
-	}
 
 	// The game raises "Failed Action: <name> is blocked by the Door." as an
 	// alert pop-up. When the alert says a cast was blocked, out of range or
@@ -6195,6 +6454,35 @@ catch { }
 		return (remaining > 0.0) ? ((long)remaining) : 0L;
 	}
 
+	// Cooldown shown on the HUD. Uses only this ability's own game timer or its
+	// own manual recast time from its last cast. Unlike GetRemainingCooldownMs
+	// it never adds the shared cast spacing, so one cast does not make every
+	// ability look like it is cooling down.
+	internal long GetDisplayCooldownMs(RotationAbility ability)
+	{
+		if (ability == null)
+		{
+			return 0L;
+		}
+		if (ability.CooldownTimerDid1 == 0 && ability.CooldownTimerDid2 == 0 && ability.CooldownTimerDid3 == 0)
+		{
+			RefreshAbilityTimerDids(ability);
+		}
+		long entityCooldownMs = GetEntityCooldownMs(ability);
+		if (entityCooldownMs > 0L)
+		{
+			return entityCooldownMs;
+		}
+		// No game timer: count from the last cast the game accepted, never from
+		// a press that may have been swallowed.
+		if (ability.CooldownMs > 0L && ability.LastConfirmedCastUtc != default(DateTime))
+		{
+			double remaining = (double)ability.CooldownMs - (DateTime.UtcNow - ability.LastConfirmedCastUtc).TotalMilliseconds;
+			return (remaining > 0.0) ? (long)remaining : 0L;
+		}
+		return 0L;
+	}
+
 	// Emergency heals must not be attempted (or retargeted) while the spell is
 	// still cooling down. Timer DIDs give the exact remaining time; abilities
 	// without timer DIDs fall back to a conservative fixed recast guard.
@@ -6284,18 +6572,7 @@ catch { }
 			bool flag = false;
 			try
 			{
-				IReadOnlyDictionary<int, IActiveEffect> readOnlyDictionary = _gameDataProvider?.GetActiveEffects();
-				if (readOnlyDictionary != null)
-				{
-					foreach (KeyValuePair<int, IActiveEffect> item in readOnlyDictionary)
-					{
-						if (item.Value.EffectDid == (int)ability.RequiredBuffDid)
-						{
-							flag = true;
-							break;
-						}
-					}
-				}
+				flag = BuffManager != null && BuffManager.IsEffectActiveByDid(ability.RequiredBuffDid);
 			}
 			catch
 			{
@@ -6367,8 +6644,101 @@ catch { }
 			}
 		}
 		return (from a in candidates
-			orderby a.Priority descending, (utcNow - a.LastFired).TotalMilliseconds descending
+			orderby (utcNow - a.LastFired).TotalMilliseconds descending
 			select a).First();
+	}
+
+	private string VisibilityCensusReportDetailed(IEntity self, IEntity picked, IReadOnlyCollection<IEntity> source)
+	{
+		int num = 0;
+		int num2 = 0;
+		int num3 = 0;
+		int num4 = 0;
+		int num5 = 0;
+		int num8 = 0;
+		int num9 = 0;
+		string text = string.Empty;
+		try
+		{
+			IReadOnlyCollection<IEntity> readOnlyCollection = ((source != null) ? source : _entities);
+			if (readOnlyCollection != null)
+			{
+				Vector3? vector = null;
+				try
+				{
+					vector = (self != null) ? GetEntityWorldPosition(self) : null;
+				}
+				catch
+				{
+					vector = null;
+				}
+				double num6 = (_config != null) ? ((double)_config.AutoTargetMaxRange) : 0.0;
+				foreach (IEntity item in readOnlyCollection)
+				{
+					try
+					{
+						if (item == null || item.InstanceId == 0L)
+						{
+							continue;
+						}
+						if (self != null && item.InstanceId == self.InstanceId)
+						{
+							continue;
+						}
+						if (!IsCountedEnemy(item))
+						{
+							continue;
+						}
+						num8++;
+				Vector3? vector2 = GetEntityWorldPosition(item);
+						if (!vector2.HasValue)
+						{
+							continue;
+						}
+						if (vector.HasValue && num6 > 0.0 && Distance(vector.Value, vector2.Value) > num6)
+						{
+							continue;
+						}
+						num5++;
+						int num7 = ReadEnemyVisibility(item);
+						if (num7 == 3)
+						{
+							num++;
+						}
+						else if (num7 == 1)
+						{
+							num2++;
+						}
+						else if (num7 == 2)
+						{
+							num3++;
+						}
+						else
+						{
+							num4++;
+						}
+						if (num5 <= 8)
+						{
+							text = text + ((text.Length == 0) ? " near: " : ", ") + item.Name + "=" + VisibilityName(num7);
+						}
+					}
+					catch
+					{
+						num9++;
+					}
+				}
+			}
+		}
+		catch
+		{
+		}
+		if ((DateTime.UtcNow - _lastEngagementLogTime).TotalSeconds >= 2.0)
+		{
+			_lastEngagementLogTime = DateTime.UtcNow;
+			Log("AUTOTARGET ENGAGE:" + EngagementCensusReport(self, source));
+		}
+		DumpEntityProperties(self, source);
+		return string.Concat(" vis: picked=", VisibilityName(ReadEnemyVisibility(picked)), " visible=", num, " invisible=", num2, " concealed=", num3, " unknown=", num4, " examined=", num5, " src=", ((source != null) ? source.Count : -1), " counted=", num8, " threw=", num9, " cens=v3", text);
 	}
 
 	internal static uint CanonicalDid(uint did)
@@ -6457,6 +6827,7 @@ catch { }
 				if (_gameDataProvider.InvokeHotbar(ability.InvokeBar.Value, ability.InvokeSlot.Value, selectedId))
 				{
 					ability.LastFired = DateTime.UtcNow;
+					NotePressForCastConfirmation(ability);
 					Log($"FIRE [{ability.KeyLabel}] {ability.Name} via InvokeHotbar(Bar{ability.InvokeBar.Value + 1} Slot{ability.InvokeSlot.Value + 1}, target={(selectedId.HasValue ? selectedId.Value.ToString() : "none")})");
 					return true;
 				}
@@ -6474,6 +6845,7 @@ catch { }
 			{
 				_gameDataProvider.InvokeAction(CanonicalDid(ability.ReferenceDid.Value), selectedId.GetValueOrDefault());
 				ability.LastFired = DateTime.UtcNow;
+				NotePressForCastConfirmation(ability);
 				Log($"FIRE [{ability.KeyLabel}] {ability.Name} via InvokeAction(0x{CanonicalDid(ability.ReferenceDid.Value):X8}, target={selectedId.GetValueOrDefault()})");
 				return true;
 			}
@@ -6492,6 +6864,7 @@ catch { }
 		{
 			_gameDataProvider?.SendInput(ability.CommandValue.Value);
 			ability.LastFired = DateTime.UtcNow;
+			NotePressForCastConfirmation(ability);
 			Log($"FIRE [{ability.KeyLabel}] {ability.Name} via SendInput(0x{ability.CommandValue.Value:X8})");
 			return true;
 		}
@@ -6502,6 +6875,7 @@ catch { }
 				HotKeyEventArgs key = HotKeyEventArgs.FromKeys(ability.VirtualKey, false, false, false);
 				_gameDataProvider?.SendKey(key);
 				ability.LastFired = DateTime.UtcNow;
+				NotePressForCastConfirmation(ability);
 				Log($"FIRE [{ability.KeyLabel}] {ability.Name} via SendKey(0x{ability.VirtualKey:X2})");
 				return true;
 			}
@@ -6510,6 +6884,7 @@ catch { }
 				Log("SendKey failed: " + ex.Message + ", falling back to OS SendInput");
 				NativeMethods.SendKeyPress((ushort)ability.VirtualKey);
 				ability.LastFired = DateTime.UtcNow;
+				NotePressForCastConfirmation(ability);
 				Log($"FIRE [{ability.KeyLabel}] {ability.Name} via OS SendInput");
 				return true;
 			}
@@ -6984,19 +7359,6 @@ catch { }
 		return list;
 	}
 
-	internal string TryResolveZoneName(uint did)
-	{
-		try
-		{
-			IGameDataProvider gameDataProvider = _gameDataProvider;
-			IPropertyMaster propMaster = gameDataProvider?.PropertyMaster;
-			return LookupNameFromDid(did, propMaster, gameDataProvider);
-		}
-		catch
-		{
-			return null;
-		}
-	}
 
 	private string LookupNameFromDid(uint did, IPropertyMaster propMaster, IGameDataProvider gameData)
 	{
@@ -7357,6 +7719,17 @@ catch { }
 				_pendingBuffRevertId = null;
 				return;
 			}
+			// A buff can be switched off while its cast is pending.
+			if (_pendingBuffAbility != null && !_pendingBuffAbility.Autocast)
+			{
+				if (_pendingBuffRevertId.HasValue)
+				{
+					PluginSelect(_pendingBuffRevertId.Value);
+				}
+				_pendingBuffTargetId = null;
+				_pendingBuffAbility = null;
+				_pendingBuffRevertId = null;
+			}
 			if (_pendingBuffAbility != null)
 			{
 				if (_pendingBuffTargetId.HasValue)
@@ -7399,28 +7772,9 @@ catch { }
 									flag3 = property2 != null && string.Equals(Convert.ToString(property2.Value), _pendingBuffAbility.ToggleExpectedValue, StringComparison.OrdinalIgnoreCase);
 								}
 							}
-							if (!flag3 && valueOrDefault != 0)
+							if (!flag3 && valueOrDefault != 0 && BuffManager != null)
 							{
-								uint cachedEffectDid = GameCache.GetCachedEffectDid(valueOrDefault);
-								if (BuffManager != null && (BuffManager.IsEffectActiveByDid(valueOrDefault) || (cachedEffectDid != 0 && BuffManager.IsEffectActiveByDid(cachedEffectDid))))
-								{
-									flag3 = true;
-								}
-								if (!flag3)
-								{
-									IReadOnlyDictionary<int, IActiveEffect> readOnlyDictionary = _gameDataProvider?.GetActiveEffects();
-									if (readOnlyDictionary != null)
-									{
-										foreach (KeyValuePair<int, IActiveEffect> item2 in readOnlyDictionary)
-										{
-											if (item2.Value.EffectDid == (int)valueOrDefault || (cachedEffectDid != 0 && item2.Value.EffectDid == (int)cachedEffectDid))
-											{
-												flag3 = true;
-												break;
-											}
-										}
-									}
-								}
+								flag3 = BuffManager.IsEffectActive(valueOrDefault, _pendingBuffAbility.Name);
 							}
 						}
 						else if (_pendingBuffAbility.ToggleStatePropertyDid != 0)
@@ -7449,11 +7803,11 @@ catch { }
 								string key2 = PartyBuffKey(valueOrDefault, _pendingBuffTargetId.Value, _pendingBuffAbility.Name);
 								_lastPartyBuffTime[key2] = utcNow;
 							}
-							Log("BUFF FIRE [" + _pendingBuffAbility.Name + "] on " + ((_pendingBuffTargetId == num2) ? "self" : "party member") + " id=" + _pendingBuffTargetId);
+							BuffLog("BUFF FIRE [" + _pendingBuffAbility.Name + "] on " + ((_pendingBuffTargetId == num2) ? "self" : "party member") + " id=" + _pendingBuffTargetId);
 						}
 						else
 						{
-							Log("BUFF FIRE [" + _pendingBuffAbility.Name + "] failed (not ready or out of range) — timer reset, will retry");
+							BuffLog("BUFF FIRE [" + _pendingBuffAbility.Name + "] failed (not ready or out of range) — timer reset, will retry");
 							if (!flag)
 							{
 								_lastPartyBuffTime.Remove(PartyBuffKey(valueOrDefault, _pendingBuffTargetId.Value, _pendingBuffAbility.Name));
@@ -7867,6 +8221,17 @@ catch { }
 							continue;
 						}
 					}
+					// Breakables and quest items are not rotation targets.
+					if (_gameDataProvider != null && _selectedObject != null && !IsHostileOrBreakable(_gameDataProvider))
+					{
+						if ((utcNow - _lastNonCombatHoldLogTime).TotalSeconds >= 2.0)
+						{
+							_lastNonCombatHoldLogTime = utcNow;
+							uint? heldWt = _selectedObject.WeeniePropertyCollection?.GetEnumProperty(287u)?.UInt32Value;
+							Log($"ROTATION HELD [{_selectedObject.Name ?? "?"}] is not an enemy (weenie=0x{heldWt.GetValueOrDefault():X}) — autocast skipped");
+						}
+						continue;
+					}
 					// Per-ability champion filter. Skipped entirely when the
 					// ability is left on "Any", so untouched abilities behave
 					// exactly as before and cost nothing extra.
@@ -8058,7 +8423,7 @@ catch { }
 							IEntity wChar = _currentEntity;
 							if (wChar != null && wChar.Location != null && !wChar.Location.Indoors)
 							{
-								Log("BUFF SKIP: wilderness area");
+								BuffLog("BUFF SKIP: wilderness area");
 								goto IL_1bd5;
 							}
 						}
@@ -8071,7 +8436,9 @@ catch { }
 					{
 						int num18 = (_autoBuffIndex + m) % BuffOrder.Count;
 						RotationAbility rotationAbility7 = BuffOrder[num18];
-						if ((!rotationAbility7.Autocast && !rotationAbility7.BuffOnMissing) || !rotationAbility7.ReferenceDid.HasValue || rotationAbility7.ReferenceDid == 0)
+						// Active is the on/off switch for a buff. BuffOnMissing only
+						// picks the mode, so a buff with Active off never casts.
+						if (!rotationAbility7.Autocast || !rotationAbility7.ReferenceDid.HasValue || rotationAbility7.ReferenceDid == 0)
 						{
 							continue;
 						}
@@ -8102,7 +8469,13 @@ catch { }
 								if (!_buffStateLogUtc.TryGetValue(buffKey, out lastStateLog) || (utcNow - lastStateLog).TotalSeconds >= 5.0)
 								{
 									_buffStateLogUtc[buffKey] = utcNow;
-									Log($"BUFF STATE [{buffKey}]: {(flag9 ? "on character" : "missing")}");
+									BuffRemaining stateRem = BuffManager?.GetEffectRemaining(rotationAbility7.ReferenceDid.Value, 0u, rotationAbility7.Name);
+									string stateRemText = "";
+									if (stateRem != null && stateRem.IsActive && stateRem.RemainingSeconds != int.MaxValue)
+									{
+										stateRemText = $" ({stateRem.RemainingSeconds}s left)";
+									}
+									BuffLog($"BUFF STATE [{buffKey}]: {(flag9 ? "on character" : "missing")}{stateRemText}");
 								}
 							}
 							if (rotationAbility7.BuffOnMissing)
@@ -8164,7 +8537,7 @@ catch { }
 							IEntity entity9 = _currentEntity;
 							if (entity9 == null || !entity9.HitPoints_Current.HasValue || entity9.HitPoints_Current.Value <= 0)
 							{
-								Log("SKIP BUFF [" + rotationAbility7.Name + "] — self is dead");
+								BuffLog("SKIP BUFF [" + rotationAbility7.Name + "] — self is dead");
 								continue;
 							}
 							if (num21.HasValue)
@@ -8172,10 +8545,10 @@ catch { }
 								_pendingBuffTargetId = num21;
 								_pendingBuffAbility = rotationAbility7;
 								_pendingBuffRevertId = null;
-								Log($"BUFF TARGET [{rotationAbility7.Name}] -> self — will fire next tick (no target swap)");
+								BuffLog($"BUFF TARGET [{rotationAbility7.Name}] -> self — will fire next tick (no target swap)");
 								break;
 							}
-							Log("SKIP BUFF [" + rotationAbility7.Name + "] — no valid target");
+							BuffLog("SKIP BUFF [" + rotationAbility7.Name + "] — no valid target");
 						}
 						else if (FireAbility(rotationAbility7, skipCooldown: true))
 						{
@@ -8184,7 +8557,7 @@ catch { }
 							_lastBuffFireTime = utcNow;
 							_buffLoopCastUtc[rotationAbility7.Name ?? ""] = utcNow;
 							long num24 = (long)rotationAbility7.DurationMinutes * 60000L + (long)rotationAbility7.DurationSeconds * 1000L;
-							Log($"AUTOCAST [Buff] [{rotationAbility7.KeyLabel}] {rotationAbility7.Name} ({(rotationAbility7.BuffOnMissing ? "on-missing" : ("every " + ((num24 > 0) ? $"{num24 / 1000}s" : "?")))}, {buffScope})");
+							BuffLog($"AUTOCAST [Buff] [{rotationAbility7.KeyLabel}] {rotationAbility7.Name} ({(rotationAbility7.BuffOnMissing ? "on-missing" : ("every " + ((num24 > 0) ? $"{num24 / 1000}s" : "?")))}, {buffScope})");
 							if (!rotationAbility7.BuffOnMissing && num24 <= 0)
 							{
 								TryLearnBuffDuration(rotationAbility7);
@@ -9213,7 +9586,6 @@ catch { }
 	private int _atRejLosGeo = 0;
 	private int _atRejLosDoor = 0;
 	private int _atRejLosUnknown = 0;
-	private int _atRejWaiting = 0;
 	private const uint ToggleStateDid = 0x100008B3u;
 	private const uint ToggleInTransitionDid = 0x10001162u;
 	private DateTime _lastLosLogUtc = DateTime.MinValue;
@@ -9628,148 +10000,7 @@ catch { }
 	// guessing why, every step is now guarded on its own and the result says how
 	// many creatures were actually looked at, plus the first few flags by name.
 	// That way one bad creature can no longer wipe out the whole count.
-	private string VisibilityCensusReportDetailed(IEntity self, IEntity picked, IReadOnlyCollection<IEntity> source)
-	{
-		int num = 0;
-		int num2 = 0;
-		int num3 = 0;
-		int num4 = 0;
-		int num5 = 0;
-		int num8 = 0;
-		int num9 = 0;
-		string text = string.Empty;
-		try
-		{
-			IReadOnlyCollection<IEntity> readOnlyCollection = ((source != null) ? source : _entities);
-			if (readOnlyCollection != null)
-			{
-				Vector3? vector = null;
-				try
-				{
-					vector = (self != null) ? GetEntityWorldPosition(self) : null;
-				}
-				catch
-				{
-					vector = null;
-				}
-				double num6 = (_config != null) ? ((double)_config.AutoTargetMaxRange) : 0.0;
-				foreach (IEntity item in readOnlyCollection)
-				{
-					try
-					{
-						if (item == null || item.InstanceId == 0L)
-						{
-							continue;
-						}
-						if (self != null && item.InstanceId == self.InstanceId)
-						{
-							continue;
-						}
-						if (!IsCountedEnemy(item))
-						{
-							continue;
-						}
-						num8++;
-				Vector3? vector2 = GetEntityWorldPosition(item);
-						if (!vector2.HasValue)
-						{
-							continue;
-						}
-						if (vector.HasValue && num6 > 0.0 && Distance(vector.Value, vector2.Value) > num6)
-						{
-							continue;
-						}
-						num5++;
-						int num7 = ReadEnemyVisibility(item);
-						if (num7 == 3)
-						{
-							num++;
-						}
-						else if (num7 == 1)
-						{
-							num2++;
-						}
-						else if (num7 == 2)
-						{
-							num3++;
-						}
-						else
-						{
-							num4++;
-						}
-						if (num5 <= 8)
-						{
-							text = text + ((text.Length == 0) ? " near: " : ", ") + item.Name + "=" + VisibilityName(num7);
-						}
-					}
-					catch
-					{
-						num9++;
-					}
-				}
-			}
-		}
-		catch
-		{
-		}
-		if ((DateTime.UtcNow - _lastEngagementLogTime).TotalSeconds >= 2.0)
-		{
-			_lastEngagementLogTime = DateTime.UtcNow;
-			Log("AUTOTARGET ENGAGE:" + EngagementCensusReport(self, source));
-		}
-		DumpEntityProperties(self, source);
-		return string.Concat(" vis: picked=", VisibilityName(ReadEnemyVisibility(picked)), " visible=", num, " invisible=", num2, " concealed=", num3, " unknown=", num4, " examined=", num5, " src=", ((source != null) ? source.Count : -1), " counted=", num8, " threw=", num9, " cens=v3", text);
-	}
 
-	private string VisibilityCensusReport(IEntity self, IEntity picked)
-	{
-		int num = 0;
-		int num2 = 0;
-		int num3 = 0;
-		int num4 = 0;
-		try
-		{
-			IReadOnlyCollection<IEntity> readOnlyCollection = _entities;
-			if (readOnlyCollection != null)
-			{
-				Vector3? vector = (self != null) ? GetEntityWorldPosition(self) : null;
-				double num5 = (_config != null) ? ((double)_config.AutoTargetMaxRange) : 0.0;
-				foreach (IEntity item in readOnlyCollection)
-				{
-					if (item == null || item.InstanceId == 0L || (self != null && item.InstanceId == self.InstanceId) || !IsCountedEnemy(item))
-					{
-						continue;
-					}
-					Vector3? vector2 = item.Location?.Position;
-					if (!vector2.HasValue || (vector.HasValue && num5 > 0.0 && Distance(vector.Value, vector2.Value) > num5))
-					{
-						continue;
-					}
-					int num6 = ReadEnemyVisibility(item);
-					if (num6 == 3)
-					{
-						num++;
-					}
-					else if (num6 == 1)
-					{
-						num2++;
-					}
-					else if (num6 == 2)
-					{
-						num3++;
-					}
-					else
-					{
-						num4++;
-					}
-				}
-			}
-		}
-		catch
-		{
-		}
-		return " vis: picked=" + VisibilityName(ReadEnemyVisibility(picked)) + " visible=" + num + " invisible=" + num2 + " concealed=" + num3 + " unknown=" + num4;
-	}
 
 	private static byte? ReadByteProperty(IProperty property)
 	{
@@ -9993,6 +10224,11 @@ catch { }
 				_lastSelectedBlockWhy = "wall(" + WorldLos.LastRule + ")";
 				return true;
 			}
+			if (terrain == WorldLos.LineResult.Unknown && WorldLos.Enabled)
+			{
+				_lastSelectedBlockWhy = "loading";
+				return true;
+			}
 			if (DoorBlocksLine(self, tgt, selfPos.Value, tgtPos.Value))
 			{
 				_lastSelectedBlockWhy = "door";
@@ -10042,6 +10278,14 @@ catch { }
 		if (terrain == WorldLos.LineResult.Unknown)
 		{
 			_atRejLosUnknown++;
+			// Map geometry for this line is not loaded yet. Do not treat the
+			// target as visible: that picks mobs behind walls right after a
+			// zone or area change.
+			if (WorldLos.Enabled)
+			{
+				LogLosBlocked(entity, selfPos.Value, tgtPos.Value, "loading");
+				return true;
+			}
 		}
 		else if (terrain == WorldLos.LineResult.Clear && (DateTime.UtcNow - _lastLosClearLogUtc).TotalSeconds >= 2.0)
 		{
@@ -10649,7 +10893,7 @@ catch { }
 					if (!_buffStateLogUtc.TryGetValue("dead:" + logKey, out skipLog) || (utcNow - skipLog).TotalSeconds >= 5.0)
 					{
 						_buffStateLogUtc["dead:" + logKey] = utcNow;
-						Log($"BUFF MEMBER [{member.Name}] [{ability.Name}]: skip — member dead or offline ({member.HitPoints}/{member.MaxHitPoints})");
+						BuffLog($"BUFF MEMBER [{member.Name}] [{ability.Name}]: skip — member dead or offline ({member.HitPoints}/{member.MaxHitPoints})");
 					}
 					continue;
 				}
@@ -10663,7 +10907,7 @@ catch { }
 						if (!_buffStateLogUtc.TryGetValue("range:" + logKey, out skipLog) || (utcNow - skipLog).TotalSeconds >= 5.0)
 						{
 							_buffStateLogUtc["range:" + logKey] = utcNow;
-							Log($"BUFF MEMBER [{member.Name}] [{ability.Name}]: skip — out of range ({rangeDist:F1}u > {maxRange:F1}u)");
+							BuffLog($"BUFF MEMBER [{member.Name}] [{ability.Name}]: skip — out of range ({rangeDist:F1}u > {maxRange:F1}u)");
 						}
 						continue;
 					}
@@ -10680,7 +10924,7 @@ catch { }
 					if (!_buffStateLogUtc.TryGetValue(logKey, out lastLog) || (utcNow - lastLog).TotalSeconds >= 5.0)
 					{
 						_buffStateLogUtc[logKey] = utcNow;
-						Log($"BUFF MEMBER [{member.Name}] [{ability.Name}]: timer ran out ({elapsedMs / 1000.0:F0}s) — recast");
+						BuffLog($"BUFF MEMBER [{member.Name}] [{ability.Name}]: timer ran out ({elapsedMs / 1000.0:F0}s) — recast");
 					}
 				}
 				else
@@ -10689,10 +10933,10 @@ catch { }
 					if (!_buffStateLogUtc.TryGetValue(logKey, out lastLog) || (utcNow - lastLog).TotalSeconds >= 5.0)
 					{
 						_buffStateLogUtc[logKey] = utcNow;
-						Log($"BUFF MEMBER [{member.Name}] [{ability.Name}]: no buff timer yet — cast");
+						BuffLog($"BUFF MEMBER [{member.Name}] [{ability.Name}]: no buff timer yet — cast");
 					}
 				}
-				_lastPartyBuffTime[key] = utcNow;
+				// The timer is set only after the cast fires (in the pending-buff handler).
 				return member.Id;
 			}
 		}
@@ -10707,53 +10951,19 @@ catch { }
 	{
 		try
 		{
+			BuffManager buffManager = BuffManager;
+			if (buffManager != null)
+			{
+				return buffManager.IsEffectActive(referenceDid, abilityName);
+			}
 			IReadOnlyDictionary<int, IActiveEffect> readOnlyDictionary = _gameDataProvider?.GetActiveEffects();
-			if (readOnlyDictionary == null || readOnlyDictionary.Count == 0)
+			if (readOnlyDictionary != null)
 			{
-				return false;
-			}
-			foreach (KeyValuePair<int, IActiveEffect> item in readOnlyDictionary)
-			{
-				if (item.Value.EffectDid == (int)referenceDid)
+				foreach (KeyValuePair<int, IActiveEffect> item in readOnlyDictionary)
 				{
-					return true;
-				}
-			}
-			uint cachedEffectDid = GameCache.GetCachedEffectDid(referenceDid);
-			if (cachedEffectDid != 0)
-			{
-				foreach (KeyValuePair<int, IActiveEffect> item2 in readOnlyDictionary)
-				{
-					if (item2.Value.EffectDid == (int)cachedEffectDid)
+					if (item.Value.EffectDid == (int)referenceDid)
 					{
 						return true;
-					}
-				}
-			}
-			if (!string.IsNullOrEmpty(abilityName))
-			{
-				IPropertyMaster propertyMaster = _gameDataProvider?.PropertyMaster;
-				if (propertyMaster != null)
-				{
-					foreach (KeyValuePair<int, IActiveEffect> item3 in readOnlyDictionary)
-					{
-						IPropertyCollection propertyCollection = propertyMaster.GetPropertyCollection((uint)item3.Value.EffectDid);
-						if (propertyCollection == null)
-						{
-							continue;
-						}
-						string text = ExtractTextFromProps(propertyCollection, (uint)item3.Value.EffectDid, propertyMaster);
-						if (!string.IsNullOrEmpty(text))
-						{
-							if (text.StartsWith("Spell: ", StringComparison.OrdinalIgnoreCase))
-							{
-								text = text.Substring(7);
-							}
-							if (string.Equals(text.Trim(), abilityName.Trim(), StringComparison.OrdinalIgnoreCase))
-							{
-								return true;
-							}
-						}
 					}
 				}
 			}
@@ -10766,75 +10976,25 @@ catch { }
 
 	internal void TryLearnBuffDuration(RotationAbility ability)
 	{
-		if (ability.DurationMinutes > 0 || ability.DurationSeconds > 0)
+		if (ability == null || ability.DurationMinutes > 0 || ability.DurationSeconds > 0)
 		{
 			return;
 		}
 		try
 		{
-			if (!ability.ReferenceDid.HasValue || ability.ReferenceDid.Value == 0)
+			uint value = ability.ReferenceDid.GetValueOrDefault();
+			BuffManager buffManager = BuffManager;
+			if (value == 0 || buffManager == null)
 			{
 				return;
 			}
-			uint value = ability.ReferenceDid.Value;
-			IReadOnlyDictionary<int, IActiveEffect> readOnlyDictionary = _gameDataProvider?.GetActiveEffects();
-			if (readOnlyDictionary == null || readOnlyDictionary.Count == 0)
+			if (buffManager.TryGetDuration(value, out float durationSeconds, out DateTime startedUtc))
 			{
-				return;
-			}
-			DateTime utcNow = DateTime.UtcNow;
-			foreach (KeyValuePair<int, IActiveEffect> item in readOnlyDictionary)
-			{
-				IActiveEffect value2 = item.Value;
-				if (!value2.Duration.HasValue || value2.Duration <= 0f || value2.Duration.GetValueOrDefault() == -1f)
-				{
-					continue;
-				}
-				float value3 = value2.Duration.Value;
-				if (value3 < 10f)
-				{
-					continue;
-				}
-				DateTime? dateTime = (Dh5Compat.EffectExpiration(value2));
-				if (!dateTime.HasValue)
-				{
-					continue;
-				}
-				DateTime dateTime2 = dateTime.Value.AddSeconds(0f - value3);
-				double totalSeconds = (utcNow - dateTime2).TotalSeconds;
-				if (!(totalSeconds >= 0.0) || !(totalSeconds <= 3.0))
-				{
-					continue;
-				}
-				SetBuffDuration(ability, value3);
+				SetBuffDuration(ability, durationSeconds);
 				if (ability.LastFired == DateTime.MinValue)
 				{
-					ability.LastFired = dateTime2;
+					ability.LastFired = startedUtc;
 				}
-				return;
-			}
-			foreach (KeyValuePair<int, IActiveEffect> item2 in readOnlyDictionary)
-			{
-				IActiveEffect value4 = item2.Value;
-				if (value4.EffectDid != (int)value || !value4.Duration.HasValue || value4.Duration <= 0f || value4.Duration.GetValueOrDefault() == -1f)
-				{
-					continue;
-				}
-				float value5 = value4.Duration.Value;
-				if (value5 < 10f)
-				{
-					continue;
-				}
-				SetBuffDuration(ability, value5);
-				if (ability.LastFired == DateTime.MinValue)
-				{
-					DateTime? dateTime3 = (Dh5Compat.EffectExpiration(value4));
-					if (dateTime3.HasValue)
-					{
-						ability.LastFired = dateTime3.Value.AddSeconds(0f - value5);
-					}
-				}
-				break;
 			}
 		}
 		catch
@@ -11631,6 +11791,24 @@ catch { }
 		{
 			File.Move(tmp, path);
 		}
+	}
+
+	// Buff log lines carry the character name because rotation.log is shared by all clients.
+	internal void BuffLog(string msg)
+	{
+		string prefix = "";
+		try
+		{
+			string name = _config?.CharacterName;
+			if (!string.IsNullOrEmpty(name))
+			{
+				prefix = "[" + name + "] ";
+			}
+		}
+		catch
+		{
+		}
+		Log(prefix + msg);
 	}
 
 	internal void Log(string msg)

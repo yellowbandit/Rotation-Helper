@@ -45,7 +45,8 @@ Write-Host "Staging into $stage"
 
 # ---- 1. clean stage (preserve user profile data) --------------------------
 if (Test-Path -LiteralPath $stage) {
-    Get-ChildItem -LiteralPath $stage -Force | Where-Object { $_.Name -ne 'profiles' } | Remove-Item -Recurse -Force
+    # Keep profiles and the shipped entitlement files (from /community) across deploys.
+    Get-ChildItem -LiteralPath $stage -Force | Where-Object { $_.Name -ne 'profiles' -and $_.Name -notlike '*.entitlement' -and $_.Name -notlike '*.entitlement.sig' } | Remove-Item -Recurse -Force
 } else {
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
 }
