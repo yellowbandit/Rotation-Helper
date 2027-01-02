@@ -1,4 +1,4 @@
-#Requires -Version 7
+﻿#Requires -Version 7
 <#
     sign-and-deploy.ps1
     Builds a DH5-signed plugin bundle for RotationHelper and deploys it to
@@ -18,9 +18,9 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$DllPath     = "H:\OPEN CODE WOW CHAT\RotationHelper\RotationHelper.DH5\bin\Release\net10.0-windows\RotationHelper.dll",
-    [string]$DepsPath    = "H:\OPEN CODE WOW CHAT\RotationHelper\RotationHelper.DH5\bin\Release\net10.0-windows\RotationHelper.deps.json",
-    [string]$SigningDir  = "H:\OPEN CODE WOW CHAT\RotationHelper\RotationHelper.DH5\signing",
+    [string]$DllPath     = (Join-Path $PSScriptRoot "..\bin\Release\net10.0-windows\RotationHelper.dll"),
+    [string]$DepsPath    = (Join-Path $PSScriptRoot "..\bin\Release\net10.0-windows\RotationHelper.deps.json"),
+    [string]$SigningDir  = $PSScriptRoot,
     [string]$PluginName  = "RotationHelper",
     [string]$PluginId    = "B1C2D3E4-F5A6-7890-1234-56789ABCDEF0",
     [string]$AuthorName  = "Tanner",
@@ -30,7 +30,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $openSsl = "C:\Program Files\Git\usr\bin\openssl.exe"
-if (-not (Test-Path -LiteralPath $openSsl)) { throw "openssl not found at $openSsl" }
+if (-not (Test-Path -LiteralPath $openSsl)) {
+    $cmd = Get-Command openssl -ErrorAction SilentlyContinue
+    if ($cmd) { $openSsl = $cmd.Source } else { throw "openssl not found (Git path or PATH)" }
+}
 
 $pfx  = Join-Path $SigningDir "$PluginName.pfx"
 $key  = Join-Path $SigningDir "$PluginName.key"
@@ -45,8 +48,9 @@ Write-Host "Staging into $stage"
 
 # ---- 1. clean stage (preserve user profile data) --------------------------
 if (Test-Path -LiteralPath $stage) {
-    # Keep profiles and the shipped entitlement files (from /community) across deploys.
-    Get-ChildItem -LiteralPath $stage -Force | Where-Object { $_.Name -ne 'profiles' -and $_.Name -notlike '*.entitlement' -and $_.Name -notlike '*.entitlement.sig' } | Remove-Item -Recurse -Force
+    # Keep profiles, plugin-written settings (buffs.json) and the shipped
+    # entitlement files (from /community) across deploys.
+    Get-ChildItem -LiteralPath $stage -Force | Where-Object { $_.Name -ne 'profiles' -and $_.Name -ne 'buffs.json' -and $_.Name -notlike '*.entitlement' -and $_.Name -notlike '*.entitlement.sig' } | Remove-Item -Recurse -Force
 } else {
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
 }
@@ -81,6 +85,9 @@ $der = $rsa.ExportSubjectPublicKeyInfo()
 $sha = [System.Security.Cryptography.SHA256]::Create()
 $signerFp = -join ($sha.ComputeHash($der) | ForEach-Object { $_.ToString("X2") })
 Write-Host "Signer fingerprint: $signerFp"
+$expectedFp = -join ($sha.ComputeHash($cert.PublicKey.ExportSubjectPublicKeyInfo()) | ForEach-Object { $_.ToString("X2") })
+Write-Host "Expected fingerprint: $expectedFp"
+if ($signerFp -ne $expectedFp) { throw "Signer fingerprint mismatch: signed DLL is not from the author key" }
 
 # ---- 5. build the signed bundle manifest ---------------------------------
 # hash every file in the stage except the manifest + its signature

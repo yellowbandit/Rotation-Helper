@@ -6,11 +6,16 @@
 3. Game client files: `D:\Games\Dungeons and Dragons Online`
 4. SDK docs: `http://sdk.dungeonhelper.com/`
 
-## Project Files
-- `RotationHelperPlugin.cs` (main plugin logic - buff targeting, timers, autocast)
-- `SetupSkillsForm.cs` (UI - buff cards, rotation grid, emergency grid)
-- `BuffManager.cs` (reference implementation for active effect checking patterns)
-- `GameDataCache.cs` (ActionDid→EffectDid cache)
+DH4 (WinForms) is retired and archived in `archive\RotationHelper.DH4\`. All active work is in `RotationHelper.DH5\`.
+
+## Project Files (DH5)
+- `RotationHelper.DH5\RotationHelperPlugin.cs` - main plugin logic, UI, and the `BuffManager`, `GameDataCache`, `SetupSkillsForm` classes
+- `RotationHelper.DH5\WorldLos.cs` - wall line-of-sight check
+- `RotationHelper.DH5\BuffLogic.cs` - pure helpers: `BuffDurationParser`, `BuffRetryPolicy`
+- `RotationHelper.DH5\Dh5Compat.cs` - DH5 compatibility helpers
+- `RotationHelper.Tests\` - dependency-free test runner for `BuffLogic.cs`
+
+Older docs named `BuffManager.cs`, `GameDataCache.cs` and `SetupSkillsForm.cs` as files. In DH5 they are classes inside `RotationHelperPlugin.cs` (verified: `BuffManager` and `GameDataCache`).
 
 ## Key SDK Facts (from Discord)
 1. **GetActiveEffects() is PLAYER-ONLY** - returns effects on the local player's character ONLY. Does NOT return effects on party members. Confirmed by Morrikan and RabidSquirrel multiple times.
@@ -34,39 +39,29 @@
 - Finding buff durations via API is unreliable - search by name returns many false positives (class profiles, crafting ingredients, etc.)
 - Better approach: read `Effect_Duration` from `IActiveEffect.Duration` at runtime when the player casts on self
 
-## Current Architecture Issues
-### Party Member Buff Detection (UNSOLVED)
-- We CANNOT detect if a party member has a buff (no per-entity active effects API)
-- Workaround: `_lastPartyBuffTime[key]` tracking with `PartyBuffKey(refDid, memberId, abilityName)`
-- BUT: if another player casts the same buff on a party member, our timer is wrong
-- Current approach: `GetActiveEffects()` pre-check for "A Party Member" type - if effect exists globally (on player), assume ALL alive party members have it (this is a heuristic)
+## Buff Tracking (current code)
+- One tracker: `BuffManager._activeEffects`. Events feed it. `SyncFromStore()` reconciles it with `GetActiveEffects()` (player only). Every buff check reads from it (`GetEffectRemaining`, `IsEffectActive`).
+- A buff counts as present when an active effect matches its effect DID, spell DID (`Effect_SpellDID`), the captured spell->effect map (`GameDataCache.CacheEffectDid`), or the buff's own captured `EffectDids` list. **Names are never used for the pass/fail decision.**
+- `RotationAbility.EffectDids` is filled by `RotationHelperPlugin.RememberBuffEffectDid` when `BuffManager.OnEffectDidCaptured` fires. It is saved in the buff order JSON.
+- `AutoBuffConfig` / `Profile.AutoBuffs` (buffs.json) is legacy and read-only for status. Active buffs are `RotationAbility` entries in `BuffOrder`. `ToggledStances` still fire stance toggles.
 
-### Spam Loop History
-1. Original: fallback loop selected any alive member ignoring timers → 5-sec recast
-2. Fixed: removed fallback loop → now only targets when timer expired
-3. BUT: detection of existing buff on party member still doesn't work → may recast on timer expiry if we never learned the duration or if someone else refreshed it
+## Party Buff Detection (still UNSOLVED)
+- We CANNOT detect if a party member has a buff (no per-entity active effects API).
+- Workaround: `_lastPartyBuffTime` timer, keyed by `PartyBuffKey(refDid, memberId, abilityName)`. This is a guess, not detection.
+- All timer access goes through `_partyBuffLock` helpers (`SetPartyBuffTime`, `TryGetPartyBuffTime`, `RemovePartyBuffTime`, `ClearPartyBuffTimes`).
+- Timers clear when a member leaves, when a member is seen for the first time, and when the quest instance changes. Sub-areas in the same quest keep timers.
+- Failed cast retry: `BuffRetryPolicy` (3 s, 6 s, 12 s, 24 s, cap 30 s). Keys are `self|<name>` and `party|<PartyBuffKey>`. The failure log is limited to one line per 5 s per key.
+- History to avoid: a fallback loop selected any alive member ignoring timers -> 5-sec recast spam. Do not add a fallback loop.
 
-### Buff Duration
-- Hardcoded `BuffDurationTable` with ~40 entries
-- `TryLearnBuffDuration()` reads `IActiveEffect.Duration` when player casts on self (only works for self-buffs)
-- `DetectCooldownFromDescription()` scans property descriptions for "N minutes" / "N seconds" text
-- Default fallback: 300s (5 min) if not in table and can't learn
-- GH = 1200s (20 min), Death Ward = 1200s (20 min)
+## Buff Duration
+- Order: `IActiveEffect.Duration` (self only, `TryGetDuration`) -> `BuffDurationTable` (~78 entries, ms) -> `BuffDurationParser.ParseFromText` for descriptions -> fallback 300 s (5 min). The self-timed path now uses the same table and 300 s fallback as the party path.
+- GH = 1200s, Death Ward = 1200s.
+- `SetBuffDuration` writes `DurationMinutes`, `DurationSeconds` and `BuffDurationMs`. The HUD buff bar reads minutes/seconds first.
 
-## Recent Changes Made
-1. Fallback loop in party-member targeting REMOVED (was the source of 5-sec recast spam)
-2. `_lastPartyBuffTime` keyed by string `$"{refDid}|{memberId}|{abilityName}"` instead of `(uint, ulong)` tuple
-3. `GetActiveEffects()` pre-check added for "A Party Member" type in target selection
-4. `GetActiveEffects()` removed from pending handler for party members (not needed, already checked)
-5. Remove button "✕" added to rotation grid, emergency grid, and buff cards (bottom-right)
-6. Buff card height increased to 220px for remove button space
-7. Buff duration table expanded from 7 to ~40 entries
-8. Default fallback increased from 120s to 300s
+## Emergency and UI notes
+- Emergency self-heal threshold is `RotationAbility.SelfHpThreshold` (percent). `CooldownMs` is still read as a fallback and still written so old saves work.
+- Unexpected SDK limit: `RequiredDebuffOnTargetDid` (~line 6590) checks the player's `GetActiveEffects()` for an effect on the selected target. That cannot work for other entities. Not fixed.
 
-## DDO Dat Reader API - Experiments
-- The API works and has game data from DDO client version 7900.0054.0508.4005
-- Search by name works but returns many false positives for common buff names due to string table matching
-- The "Spell" WeenieType (0x000A0081) only contains 186 area-effect spells (clouds, walls, storms), NOT buff spells
-- Buff spells/effects are stored as 0x70xxxxxx EffectDIDs, NOT as Weenie Type objects
-- To find buff duration at runtime: check `IActiveEffect.Duration` (float seconds) or `IActiveEffect.CalculateExpiration()` on the local player's active effects
-- The API can be used to explore specific EffectDIDs once found via the SDK at runtime
+## Tests
+- `dotnet run --project RotationHelper.Tests -c Release` runs 18 checks for `BuffDurationParser` and `BuffRetryPolicy`. No other tests exist.
+- Known open items: decompiler residue (`goto IL_*`, ~190 catch blocks) in `RotationHelperPlugin.cs`; legacy `AutoBuffConfig` path; `BuffDurationTable` name matching; no in-game test run.
